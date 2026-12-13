@@ -112,6 +112,17 @@ def cmd_interim(row_id, token, text, card=False, env=None, opener=None):
     return 0 if status == 200 else 1
 
 
+def cmd_tool(row_id, token, name, detail="tool",
+             env=None, opener=None):
+    """工具起止埋点：name=tool_start|tool_end，detail=工具名。"""
+    status, body = api(
+        "POST", f"/queue/{row_id}/milestone",
+        {"name": name, "detail": detail, "claim_token": token},
+        env=env, opener=opener)
+    print(json.dumps(body, ensure_ascii=False))
+    return 0 if status == 200 else 1
+
+
 def cmd_renew(row_id, token, env=None, opener=None,
               touch=_touch_heartbeat):
     status, body = api("POST", f"/queue/{row_id}/renew",
@@ -147,6 +158,11 @@ def main(argv=None):
                            help="探针标记，如 guard（旁聊守窗）")
             p.add_argument("--slot", type=int, default=1,
                            help="双守窗槽位")
+    p = sub.add_parser("tool")
+    p.add_argument("row_id", type=int)
+    p.add_argument("token")
+    p.add_argument("name", choices=("tool_start", "tool_end"))
+    p.add_argument("--detail", default="tool")
     p = sub.add_parser("renew")
     p.add_argument("row_id", type=int)
     p.add_argument("token")
@@ -156,6 +172,9 @@ def main(argv=None):
         for rid in args.row_id:
             rc = cmd_claim(rid) or rc
         return rc
+    if args.cmd == "tool":
+        return cmd_tool(args.row_id, args.token, args.name,
+                        args.detail)
     if args.cmd == "renew":
         return cmd_renew(args.row_id, args.token)
     text = sys.stdin.read() if args.stdin else args.text

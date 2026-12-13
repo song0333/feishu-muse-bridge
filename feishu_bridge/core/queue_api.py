@@ -51,6 +51,7 @@ from feishu_bridge.core.feishu_util import (DEFAULT_TEXT_CHUNK_LIMIT, chunk_text
                          is_short_link_share, make_uuid,
                          normalize_text_link_share, parse_target,
                          strip_markdown)
+from feishu_bridge.core import probe as _probe
 from feishu_bridge.core.guard import (ensure_mentions_allowed,
                                     ensure_outbound_target, sender_allowed,
                                     tighten_permissions)
@@ -152,6 +153,9 @@ def ensure_columns(conn):
             ("interim_count", "ALTER TABLE messages ADD COLUMN interim_count INTEGER DEFAULT 0"),
             ("interim_last_at_ms", "ALTER TABLE messages ADD COLUMN interim_last_at_ms INTEGER DEFAULT 0"),
             ("interim_text", "ALTER TABLE messages ADD COLUMN interim_text TEXT DEFAULT ''"),
+            ("send_receipt_at_ms", "ALTER TABLE messages ADD COLUMN send_receipt_at_ms INTEGER DEFAULT 0"),
+            ("watchdog_progress_at_ms", "ALTER TABLE messages ADD COLUMN watchdog_progress_at_ms INTEGER DEFAULT 0"),
+            ("watchdog_alert_at_ms", "ALTER TABLE messages ADD COLUMN watchdog_alert_at_ms INTEGER DEFAULT 0"),
         ):
             if col not in cols:
                 try:
@@ -214,6 +218,7 @@ def ensure_columns(conn):
             )
             """
         )
+        _probe.ensure_table(conn)
         conn.commit()
 
 
@@ -719,6 +724,8 @@ def _retry_one(row_id: int, send_fn, now: int):
             _finish_progress_card(progress_card_id or "", via_card)
         else:
             print(f"[retry] row {row_id} fence lost after send")
+        _probe.record_path(DB_PATH, row_id, "send_receipt", "retry")
+        _probe.record_path(DB_PATH, row_id, "finalized", "retry")
         return True, True, False
     new_attempts = (attempts or 0) + 1
     if not is_retryable_send_error(error):
@@ -734,6 +741,8 @@ def _retry_one(row_id: int, send_fn, now: int):
         "AND claim_token=?",
         (error, sent_count, new_attempts, now + delay,
          needs_agent, row_id, token))
+    _probe.record_path(DB_PATH, row_id, "send_retry",
+                       f"attempt{new_attempts}")
     if needs_agent:
         _notify_send_failure(row_id, chat_id, reply_text)
     return True, False, bool(needs_agent)
@@ -786,6 +795,138 @@ AUTO_RENEW_LONG_CAP_SECS = 1800
 AUTO_RENEW_NORMAL_CAP_SECS = 900
 
 
+def sweep_orphans(conn, now):
+    """卡住未收尾清扫（id113/119 教训）：processing 超 300s
+    无 reply_started/interim，且同会话已有更新的 done 行
+    （后续轮次已答）→ 判孤儿合并行，标 done 不再占位；
+    超续租上限且无后续 done → 放回 new 等 hook 重唤醒。
+    返回 (orphan_closed, released)。"""
+    from feishu_bridge.core.task_kind import is_long_task
+    closed = released = 0
+    rows = conn.execute(
+        "SELECT id, chat_id, content, first_claimed_at, "
+        "reply_started_at, interim_count, claimed_at FROM messages "
+        "WHERE status='processing'").fetchall()
+    for (row_id, chat_id, content, first_ms, reply_ms, interim,
+         claimed_at) in rows:
+        if not first_ms:
+            continue
+        age = now - first_ms / 1000
+        newer_done = conn.execute(
+            "SELECT COUNT(*) FROM messages WHERE chat_id=? "
+            "AND id>? AND status='done'",
+            (chat_id, row_id)).fetchone()[0]
+        if (newer_done and not reply_ms
+                and (age > 600 or (age > 300 and not interim))):
+            cur = conn.execute(
+                "UPDATE messages SET status='done', claim_token='', "
+                "reply_text='(已合并回复)', replied_at=? "
+                "WHERE id=? AND status='processing'",
+                (int(now * 1000), row_id))
+            if cur.rowcount:
+                _probe.record(conn, row_id, "orphan_closed",
+                              f"age{int(age)}s newer_done{newer_done}")
+                closed += 1
+            continue
+        cap = (AUTO_RENEW_LONG_CAP_SECS if is_long_task(content)
+               else AUTO_RENEW_NORMAL_CAP_SECS)
+        if (age > cap and not newer_done
+                and now - (claimed_at or 0) > 300):
+            cur = conn.execute(
+                "UPDATE messages SET status='new', claim_token='', "
+                "claimed_at=0, first_claimed_at=0 "
+                "WHERE id=? AND status='processing'", (row_id,))
+            if cur.rowcount:
+                _probe.record(conn, row_id, "released_stale",
+                              f"age{int(age)}s")
+                released += 1
+    return closed, released
+
+
+# 处理看门狗（2026-12-13 守窗阻塞复盘 3/4 条，机制层不靠自觉）：
+# processing 满 60s 无 interim/首帧 → 自动一句进度回执；
+# 满 120s 仍无进展 → 异常总结文本 + 选项卡（继续等/停止）。
+# 由 auto_renew 每 60s 扫一轮触发，去重列防重复发。
+WATCHDOG_PROGRESS_SECS = 60
+WATCHDOG_ALERT_SECS = 120
+
+
+def watchdog_once(now=None, send_text=None, send_options=None):
+    """扫 processing 行发进度/异常，返回 (progress_sent, alert_sent)。"""
+    now = int(now if now is not None else time.time())
+    send_text = send_text or (
+        lambda chat_id, text, scope: send_reply_to_feishu(
+            chat_id, [text], uuid_scope=scope)[0])
+    if send_options is None:
+        def send_options(chat_id, open_id, row_id, options):
+            from feishu_bridge.core import progress_card
+            progress_card.send_options_only_card(
+                chat_id, open_id or "", row_id, options,
+                uuid=make_uuid(f"watchdog{row_id}", 0, chat_id or ""))
+            return True
+    conn = _connect()
+    progress_sent = alert_sent = 0
+    try:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)")}
+        if "watchdog_progress_at_ms" not in cols:
+            return 0, 0
+        rows = conn.execute(
+            "SELECT id, chat_id, open_id, content, first_claimed_at, "
+            "interim_count, first_frame_at, watchdog_progress_at_ms, "
+            "watchdog_alert_at_ms FROM messages "
+            "WHERE status='processing' AND message_type!='card_action'"
+        ).fetchall()
+        for (row_id, chat_id, open_id, content, first_ms, interim,
+             first_frame, wd_prog, wd_alert) in rows:
+            if not first_ms or not chat_id:
+                continue
+            age = now - first_ms / 1000
+            has_progress = bool(interim) or bool(first_frame)
+            if age >= WATCHDOG_ALERT_SECS:
+                if wd_alert:
+                    continue
+                mins = max(1, round(age / 60))
+                text = (f"这条处理了约 {mins} 分钟还没完成"
+                        + ("，已发过进度但仍无新进展" if has_progress
+                           else "，且没有任何进度回执")
+                        + "。可能是长工具/等授权堵住了守窗。"
+                        "你可以继续等，或停止这条。")
+                cur = conn.execute(
+                    "UPDATE messages SET watchdog_alert_at_ms=? "
+                    "WHERE id=? AND COALESCE(watchdog_alert_at_ms,0)=0",
+                    (now * 1000, row_id))
+                conn.commit()
+                if cur.rowcount and send_text(
+                        chat_id, text, f"q{row_id}-watchdog"):
+                    try:
+                        send_options(chat_id, open_id, row_id,
+                                     ["继续等", "停止这条"])
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"[watchdog] options failed id={row_id}: {exc}")
+                    _probe.record(conn, row_id, "guard_blocked",
+                                  f"alert age{int(age)}s")
+                    conn.commit()
+                    alert_sent += 1
+                continue
+            if (age >= WATCHDOG_PROGRESS_SECS and not has_progress
+                    and not wd_prog):
+                cur = conn.execute(
+                    "UPDATE messages SET watchdog_progress_at_ms=? "
+                    "WHERE id=? AND COALESCE(watchdog_progress_at_ms,0)=0",
+                    (now * 1000, row_id))
+                conn.commit()
+                if cur.rowcount and send_text(
+                        chat_id, "还在处理中，好了马上发你。",
+                        f"q{row_id}-wdprogress"):
+                    _probe.record(conn, row_id, "watchdog_progress",
+                                  f"age{int(age)}s")
+                    conn.commit()
+                    progress_sent += 1
+    finally:
+        conn.close()
+    return progress_sent, alert_sent
+
+
 def auto_renew_once(now=None):
     """扫一轮 processing 行自动续租，返回续租行数。"""
     from feishu_bridge.core.task_kind import is_long_task
@@ -796,6 +937,14 @@ def auto_renew_once(now=None):
         cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)")}
         if "first_claimed_at" not in cols:
             return 0
+        sweep_orphans(conn, now)
+        conn.commit()
+        conn.close()
+        try:
+            watchdog_once(now)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[watchdog] sweep failed: {exc}")
+        conn = _connect()
         rows = conn.execute(
             "SELECT id, content, first_claimed_at, claimed_at "
             "FROM messages WHERE status='processing'").fetchall()
@@ -939,6 +1088,9 @@ class Handler(BaseHTTPRequestHandler):
                     "AND status IN ('new', 'send_failed')",
                     (int(time.time()), _now_ms, _now_ms, token, row_id),
                 )
+                if cur.rowcount:
+                    _probe.record(conn, row_id, "claimed")
+                    _probe.record(conn, row_id, "first_action")
                 conn.commit()
                 if cur.rowcount == 0:
                     return self._json(409, {"error": "already claimed or replied"})
@@ -956,10 +1108,13 @@ class Handler(BaseHTTPRequestHandler):
         # POST /queue/<id>/milestone：worker 内部分段埋点
         # （first_action/tool/gen_done），带令牌、只记首次。
         if action == "milestone":
+            _mname = str(payload.get("name") or "")
             col = {"first_action": "worker_first_action_at",
                    "tool": "worker_tool_at",
-                   "gen_done": "worker_gen_done_at"}.get(
-                       str(payload.get("name") or ""))
+                   "tool_start": "worker_tool_at",
+                   "gen_done": "worker_gen_done_at"}.get(_mname)
+            if _mname == "tool_end":
+                col = "worker_tool_at"
             if not col:
                 return self._json(400, {"error": "unknown milestone"})
             conn = _connect()
@@ -976,6 +1131,10 @@ class Handler(BaseHTTPRequestHandler):
                     f"COALESCE({col},0)=0 THEN ? ELSE {col} END "
                     "WHERE id=? AND status='processing' AND claim_token=?",
                     (int(time.time() * 1000), row_id, row[1]))
+                _ev = {"tool": "tool_start"}.get(_mname, _mname)
+                if _ev in _probe.EVENTS:
+                    _probe.record(conn, row_id, _ev,
+                                  str(payload.get("detail") or "tool"))
                 conn.commit()
                 return self._json(200, {"ok": True, "id": parts[1],
                                         "milestone": payload.get("name")})
@@ -1139,6 +1298,9 @@ class Handler(BaseHTTPRequestHandler):
                      json.dumps([{"open_id": t.open_id, "name": t.name}
                                  for t in mentions], ensure_ascii=False),
                      row_id, stored_token))
+                if cur.rowcount:
+                    _probe.record(conn, row_id, "gen_done")
+                    _probe.record(conn, row_id, "reply_started")
                 conn.commit()
                 if cur.rowcount == 0:
                     return self._json(409, {"error": "claim lost before send"})
@@ -1194,6 +1356,8 @@ class Handler(BaseHTTPRequestHandler):
                          1 if new_text else 0, now,
                          now + (retry_delay_secs(1) if retryable else 0),
                          row_id, stored_token))
+                    _probe.record(conn, row_id, "send_retry",
+                                  "first_send_failed")
                     conn.commit()
                     return self._json(
                         502, {"ok": False, "id": parts[1],
@@ -1226,10 +1390,15 @@ class Handler(BaseHTTPRequestHandler):
                               "chunks": len(chunks), "sent_chunks": sent_count,
                               "send_error": "claim lost after send",
                               "queued_reply": reply_text})
+                _now_ms = int(time.time() * 1000)
                 conn.execute(
-                    "UPDATE messages SET first_frame_at=? WHERE id=? "
-                    "AND COALESCE(first_frame_at,0)=0",
-                    (int(time.time() * 1000), row_id))
+                    "UPDATE messages SET first_frame_at=CASE WHEN "
+                    "COALESCE(first_frame_at,0)=0 THEN ? ELSE "
+                    "first_frame_at END, send_receipt_at_ms=? "
+                    "WHERE id=?", (_now_ms, _now_ms, row_id))
+                _probe.record(conn, row_id, "first_frame")
+                _probe.record(conn, row_id, "send_receipt")
+                _probe.record(conn, row_id, "finalized")
                 conn.commit()
                 _remove_ack_reaction_bg(row_id, message_id or "",
                                         ack_reaction_id or "")
@@ -1325,6 +1494,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(502, {"ok": False, "id": parts[1],
                                         "sent_to_feishu": False,
                                         "send_error": error})
+            _probe.record_path(DB_PATH, row_id, "interim",
+                               f"slot{slot}")
             return self._json(200, {"ok": True, "id": parts[1],
                                     "sent_to_feishu": True,
                                     "deduped": False,

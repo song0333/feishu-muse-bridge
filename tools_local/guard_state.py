@@ -57,10 +57,25 @@ def record_hit(slot=1, now=None, path=None):
         pass
     max_rounds, max_hours = _limits()
     age_hours = (now - int(data["started_at"])) / 3600
+    rollover = (data["rounds"] >= max_rounds
+                or age_hours >= max_hours)
+    try:  # 探针事件（仅真实状态文件，测试临时路径不记）
+        if path != state_path(slot):
+            raise ValueError('test path')
+        import sys as _sys
+        _sys.path.insert(0, BRIDGE_DIR)
+        from feishu_bridge.core import probe as _probe
+        _db = os.path.join(BRIDGE_DIR, "messages.db")
+        _probe.record_path(_db, 0, "heartbeat",
+                           f"slot{slot} rounds{data['rounds']}")
+        if rollover:
+            _probe.record_path(_db, 0, "rollover",
+                               f"slot{slot} rounds{data['rounds']}")
+    except Exception:  # noqa: BLE001 探针不阻塞守窗
+        pass
     return {"rounds": data["rounds"],
             "age_hours": round(age_hours, 2),
-            "rollover": data["rounds"] >= max_rounds
-            or age_hours >= max_hours}
+            "rollover": rollover}
 
 
 def reset(slot=1, path=None):

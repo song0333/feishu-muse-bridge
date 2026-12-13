@@ -848,7 +848,10 @@ class TestAckAndEnqueue(GatewayBase):
         with mock.patch.object(gateway.time, "sleep") as sleep:
             self.assertTrue(gateway.enqueue("m_retry", DM, OWNER,
                                             "text", "hi"))
-        self.assertEqual(sleep.call_count, 2)
+        # time.sleep 是全局的，后台线程也会调；只数重试退避值
+        delays = [c.args[0] for c in sleep.call_args_list
+                  if c.args and c.args[0] in (0.1, 0.2, 0.4)]
+        self.assertEqual(delays, [0.1, 0.2])
 
     def test_enqueue_operational_error_exhausted(self):
         class Always:

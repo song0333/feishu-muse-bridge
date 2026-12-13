@@ -44,6 +44,7 @@ from lark_oapi.event.callback.model.p2_card_action_trigger import (
     P2CardActionTriggerResponse,
 )
 
+from feishu_bridge.core import probe as _probe
 from feishu_bridge.core.guard import (redact_body, require_allowlist_or_exit,
                                     sender_allowed, tighten_permissions)
 from feishu_bridge.tools.prune_old_frames import prune_old_frames
@@ -181,6 +182,7 @@ def init_db(path: str) -> sqlite3.Connection:
         ("interim_count", "ALTER TABLE messages ADD COLUMN interim_count INTEGER DEFAULT 0"),
         ("interim_last_at_ms", "ALTER TABLE messages ADD COLUMN interim_last_at_ms INTEGER DEFAULT 0"),
         ("interim_text", "ALTER TABLE messages ADD COLUMN interim_text TEXT DEFAULT ''"),
+        ("send_receipt_at_ms", "ALTER TABLE messages ADD COLUMN send_receipt_at_ms INTEGER DEFAULT 0"),
     ):
         if col not in cols:
             try:
@@ -1043,6 +1045,11 @@ def _add_ack_reaction_bg(message_id: str, chat_id: str,
                         "UPDATE messages SET ack_reaction_id=? "
                         "WHERE message_id=?",
                         (reaction_id, message_id))
+                _r = conn.execute(
+                    "SELECT id FROM messages WHERE message_id=?",
+                    (message_id,)).fetchone()
+                if _r:
+                    _probe.record(conn, _r[0], "typing_ack")
                 conn.commit()
             finally:
                 conn.close()
@@ -1121,8 +1128,14 @@ def enqueue(message_id, chat_id, open_id, message_type, content, file_key="", fi
                     (message_id, chat_id, open_id, message_type, content, file_key, file_name,
                      int(create_time_ms or 0), source),
                 )
-                DB.commit()
                 inserted = cur.rowcount == 1
+                if inserted:
+                    try:
+                        _probe.record(DB, cur.lastrowid, "enqueued",
+                                      source)
+                    except Exception:  # noqa: BLE001 探针不阻塞入队
+                        pass
+                DB.commit()
                 # D1：入队成功后加 Typing 表情（实时 source='wss' 与
                 # 回补 source='backfill' 都加；卡片动作行
                 # message_type='card_action' 不加；线程内做，

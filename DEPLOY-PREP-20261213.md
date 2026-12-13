@@ -571,3 +571,17 @@ bash tests_local/run_all.sh   # 全量测试 + 分支覆盖率 + coverage.json
 2. 存量补授：drive files list 盘到 5 个机器人建文件（古筝计划模型训练报告、TinyRobot 版本发布记录、Marley测试表-20261213 三张多维表格 + Marley测试文档-20261213 + Marley测试电子表格-20261213），逐个 POST /drive/v1/permissions/{token}/members?type=... 给机主 open_id（.env）加 perm=full_access，成员列表（items）核对 owner_perm=full_access，5/5。
 3. 流程改：新增 core/share_owner.grant_owner_full_access/owner_perm + tools/share_owner（grant/grant-all/check）；bitable create-app、drive mkdir/导入 docx 建后自动授权，create_doc 分享 perm edit→full_access。守则同步：lark-cli 建文档/表后必须跑 share_owner grant 确认 owner_perm=full_access 再发链接（hook prompt 同步待主 agent hooks.update，守窗读守则文件生效）。
 4. 测试：新增 test_share_owner 3 例，全量 857/857 OK，覆盖率 TOTAL 91%。CLI 新进程生效无需重启服务。
+
+## 延迟探针异常可定位升级（2026-12-13 15:10 机主要求）
+- 事件表 probe_events（core/probe.py）：enqueued/typing_ack/claimed/first_action/tool_start/tool_end（detail=工具名，queue_cli tool 打点）/gen_done/reply_started/first_frame/send_receipt/send_retry/interim/heartbeat/rollover/orphan_closed/released_stale；messages 加 send_receipt_at_ms。
+- 诊断 latency_probe.diagnose：端到端>30s或分段超阈值→根因六类（排队/冷启动/生成长/工具慢/发送重试/卡住未收尾）+分段耗时+工具耗时+优化建议；`latency_probe.py --anomalies` 一键最近异常清单，build_report 尾部附带。
+- 卡住行：id113 已 done（合并处理，久等1009s）；id119 processing 孤儿（发过interim、后续6轮已答、769s未收尾）→清扫器 sweep_orphans（auto_renew 每轮跑）：超300s无进展且同会话有更新done→标done合并；超600s发过回执同样收尾；超续租上限且租约过期无后续→放回new重唤醒。id119 已 orphan_closed。
+- 守则同步：异常/延迟主动跑 --anomalies 报哪里问题+多久+如何优化；长工具 tool_start/end 打点。hook prompt 同步待主 agent hooks.update（守窗读守则文件生效）。
+- 测试 873/873 OK，覆盖率90%（含一既有抖动用例断言修复：全局sleep被后台线程污染）。双服务重启 active、health ok。
+
+## 守窗阻塞优化四条核查补齐（2026-12-13 15:25）
+1. 守窗阻塞上限60s：守则定版写入 prompt（等授权/长工具转后台+interim，守窗释放）；机制兜底看门狗。
+2. 并行槽放宽：已落地且更严——hook 主槽 processing 长任务/忙超30s/未claim>1 自动 parallel 唤醒槽2（feishu-new-message.sh:258-268）。
+3. 看门狗：queue_api.watchdog_once 随 auto_renew 每60s扫，processing满120s发异常总结+选项卡（继续等/停止这条），去重列 watchdog_alert_at_ms，探针事件 guard_blocked。
+4. 自动进度：满60s无interim/首帧自动一句进度回执，去重 watchdog_progress_at_ms。
+探针新增「守窗阻塞」根因（排队认领>60s或guard_blocked事件）+优化建议。测试新增 test_guard_watchdog 2例，全量875/875 OK，覆盖率90%。

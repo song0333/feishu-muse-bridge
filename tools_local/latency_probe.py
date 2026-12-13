@@ -26,6 +26,7 @@ BRIDGE_DIR = os.path.dirname(os.path.dirname(
 DB_PATH = os.path.join(BRIDGE_DIR, "messages.db")
 
 SEGMENTS = [
+    ("回复开始→发送回执", "reply_started_at", "send_receipt_at_ms"),
     ("入队→Typing确认", "create_time_ms", "ack_reaction_at_ms"),
     ("入队→interim回执", "create_time_ms", "interim_last_at_ms"),
     ("入队→唤醒", "create_time_ms", "last_wake_ms"),
@@ -204,6 +205,143 @@ def execution_lines(done):
     ]
 
 
+
+# ---- 异常自动诊断（2026-12-13 可定位升级）----
+# 阈值（秒）：超限即分类。根因六类：排队/冷启动/生成长/
+# 工具慢/发送重试/卡住未收尾。每条诊断给耗时+优化建议，
+# 守则要求异常时主动向机主报这三件。
+THRESHOLDS = {"queue": 5, "cold_claim": 20, "gen": 20,
+              "tool": 15, "send": 5, "total": 30, "stuck": 300}
+
+_ADVICE = {
+    "排队": "守窗未命中或被长任务堵：查心跳新鲜度，必要时开槽2并行",
+    "冷启动": "分身冷启动装载：保活守窗/预热，别让心跳过期",
+    "生成长": "生成段长：simple短答、长任务先interim、查资料一次并行",
+    "工具慢": "工具本身慢：先interim回执，长工具异步化或换快路径缓存",
+    "发送重试": "发送失败重试：查send_error与接口限频，原文续发不改措辞",
+    "卡住未收尾": "processing孤儿：清扫器已自动收尾/放回，查worker为何没reply",
+    "守窗阻塞": "守窗被长阻塞占住：等授权/长工具转后台不堵守窗，并行槽放宽自动开槽2，看门狗60s进度/120s异常卡",
+}
+
+
+def _seg(row, a, b):
+    x, y = _ms(row, a), _ms(row, b)
+    return (y - x) / 1000 if x and y and y >= x else None
+
+
+def diagnose(row, events=None, now_ms=None):
+    """单行诊断。返回 None（正常）或 dict：
+    {id,total,cause,segments{名:秒},tools,advice}。
+    触发：端到端>30s 或任一分段超阈值 或卡住。"""
+    events = events or []
+    now_ms = now_ms or int(time.time() * 1000)
+    create = _ms(row, "create_time_ms")
+    replied = _ms(row, "replied_at")
+    total = ((replied - create) / 1000 if create and replied
+             else (now_ms - create) / 1000 if create else 0)
+    segs = {}
+    for label, a, b in (("排队认领", "create_time_ms",
+                         "first_claimed_at"),
+                        ("生成", "first_claimed_at",
+                         "reply_started_at"),
+                        ("发送", "reply_started_at",
+                         "send_receipt_at_ms")):
+        v = _seg(row, a, b)
+        if v is not None:
+            segs[label] = round(v, 1)
+    # 工具耗时：事件配对优先，旧行回落 worker_tool_at 段
+    tools = []
+    try:
+        import sys as _sys
+        _sys.path.insert(0, BRIDGE_DIR)
+        from feishu_bridge.core.probe import tool_durations
+        tools = [(n, round(d, 1))
+                 for n, d in tool_durations(events)]
+    except Exception:  # noqa: BLE001
+        pass
+    tool_total = sum(d for _n, d in tools)
+    stuck = (row.get("status") in ("processing", "sending")
+             and create and total > THRESHOLDS["stuck"])
+    cause = None
+    if any(e.get("event") == "guard_blocked" for e in events) or (
+            segs.get("排队认领", 0) > 60):
+        cause = "守窗阻塞"
+    elif stuck:
+        cause = "卡住未收尾"
+    elif (row.get("send_attempts") or 0) > 0 or any(
+            e.get("event") == "send_retry" for e in events):
+        if total > THRESHOLDS["total"] or segs.get("发送", 0) > THRESHOLDS["send"]:
+            cause = "发送重试"
+    if cause is None and tools and max(d for _n, d in tools) > THRESHOLDS["tool"]:
+        cause = "工具慢"
+    if cause is None and segs.get("生成", 0) > THRESHOLDS["gen"] \
+            and tool_total < segs["生成"] * 0.5:
+        cause = "生成长"
+    if cause is None and segs.get("排队认领", 0) > THRESHOLDS["cold_claim"]:
+        cause = "冷启动"
+    if cause is None and segs.get("排队认领", 0) > THRESHOLDS["queue"]:
+        cause = "排队"
+    if cause is None and total > THRESHOLDS["total"]:
+        if (row.get("reply_text") or "").strip() == "(已合并回复)":
+            cause = "卡住未收尾"  # 合并行久等才被收尾
+        elif segs.get("排队认领", 0) <= THRESHOLDS["queue"]:
+            cause = "生成长"  # 认领快、慢在认领后
+        else:
+            cause = "生成长" if segs.get("生成", 0) >= segs.get(
+                "排队认领", 0) else "排队"
+    if cause is None:
+        return None
+    return {"id": row.get("id"), "total_s": round(total, 1),
+            "cause": cause, "segments": segs, "tools": tools,
+            "status": row.get("status"),
+            "advice": _ADVICE[cause],
+            "content": (row.get("content") or "")[:40]}
+
+
+def anomaly_lines(db_path=DB_PATH, limit=30, now_ms=None):
+    """最近异常清单（一键）：逐行诊断+事件时间线摘要。"""
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = [normalize(dict(r)) for r in conn.execute(
+            "SELECT * FROM messages WHERE message_type!='card_action' "
+            "ORDER BY id DESC LIMIT ?", (limit,))]
+        events_by_row = {}
+        try:
+            for r in conn.execute(
+                    "SELECT row_id,event,ts_ms,detail "
+                    "FROM probe_events ORDER BY ts_ms"):
+                events_by_row.setdefault(r[0], []).append(
+                    {"event": r[1], "ts_ms": r[2],
+                     "detail": r[3]})
+        except sqlite3.Error:
+            pass
+        guard_events = events_by_row.get(0, [])[-5:]
+    finally:
+        conn.close()
+    out = [f"## 异常清单（最近 {limit} 行）"]
+    found = 0
+    for row in rows:
+        d = diagnose(row, events_by_row.get(row["id"], []),
+                      now_ms)
+        if not d:
+            continue
+        found += 1
+        seg = " ".join(f"{k}{v}s" for k, v in d["segments"].items())
+        tool = " ".join(f"{n}:{v}s" for n, v in d["tools"][:3])
+        out.append(
+            f"- id{d['id']} [{d['cause']}] 总{d['total_s']}s "
+            f"{seg}" + (f" 工具[{tool}]" if tool else "")
+            + f" | {d['content']}")
+        out.append(f"  优化：{d['advice']}")
+    if not found:
+        out.append("- 无异常（端到端与分段均在阈值内）")
+    if guard_events:
+        out.append("守窗事件：" + " ".join(
+            f"{e['event']}({e['detail']})" for e in guard_events))
+    return out
+
+
 def stuck_rows(rows, now_ms=None, threshold_s=180):
     now_ms = now_ms or int(time.time() * 1000)
     out = []
@@ -281,6 +419,7 @@ def build_report(db_path=DB_PATH, limit=30, now_ms=None):
               f"{len(stuck)}"]
     for sid, mtype, status, age in stuck:
         lines.append(f"- id{sid} {mtype} {status} 已 {age}s")
+    lines += [""] + anomaly_lines(db_path, limit, now_ms)
     if "worker_first_action_at" not in cols:
         lines.append("注：worker 内部分段列尚未迁移，"
                      "重启服务后生效。")
@@ -291,8 +430,13 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="飞书桥延迟探针")
     parser.add_argument("--limit", type=int, default=30)
     parser.add_argument("--db", default=DB_PATH)
+    parser.add_argument("--anomalies", action="store_true",
+                        help="只输出最近异常清单")
     args = parser.parse_args(argv)
-    print(build_report(args.db, args.limit))
+    if args.anomalies:
+        print("\n".join(anomaly_lines(args.db, args.limit)))
+    else:
+        print(build_report(args.db, args.limit))
     return 0
 
 
