@@ -15,12 +15,14 @@ import json
 import os
 import sys
 import tempfile
+from urllib.parse import quote
 
 import requests
 from dotenv import load_dotenv
 
 from feishu_bridge.core.feishu_api import (BASE, MEDIA_MAX_BYTES, FeishuError, check_media_bytes,
                         fail_error, get_tenant_access_token)
+from feishu_bridge.core.guard import resolve_download_path, sanitize_file_key
 
 load_dotenv(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), ".env"))
 
@@ -37,12 +39,30 @@ def main() -> None:
     parser.add_argument("--out", default="")
     args = parser.parse_args()
 
+    # Marley P1-3：file_key/message_id 净化 + 落盘路径断言在
+    # downloads 内，全部在取 token/发请求之前拦截。
+    bridge_dir = os.path.dirname(os.path.dirname(
+        os.path.dirname(os.path.abspath(__file__))))
+    download_dir = os.environ.get(
+        "DOWNLOAD_DIR", os.path.join(bridge_dir, "downloads"))
+    if not os.path.isabs(download_dir):
+        download_dir = os.path.join(bridge_dir, download_dir)
+    try:
+        sanitize_file_key(args.file_key)
+        sanitize_file_key(args.message_id)
+        out = resolve_download_path(download_dir, args.file_key, args.out)
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        sys.exit(1)
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+
     try:
         token = get_tenant_access_token()
     except FeishuError as e:
         fail_error(e, "get tenant_access_token")
 
-    url = f"{BASE}/im/v1/messages/{args.message_id}/resources/{args.file_key}"
+    url = (f"{BASE}/im/v1/messages/{quote(args.message_id, safe='')}"
+           f"/resources/{quote(args.file_key, safe='')}")
     try:
         resp = requests.get(
             url,
@@ -65,12 +85,6 @@ def main() -> None:
               file=sys.stderr)
         sys.exit(1)
 
-    out = args.out
-    if not out:
-        os.makedirs(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "downloads"), exist_ok=True)
-        out = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "downloads", args.file_key)
-    else:
-        os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
     out_dir = os.path.dirname(os.path.abspath(out))
     tmp_fd, tmp_path = tempfile.mkstemp(prefix=".fetch-", dir=out_dir)
 

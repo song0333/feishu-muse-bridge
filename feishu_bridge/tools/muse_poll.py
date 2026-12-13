@@ -21,7 +21,9 @@ try:
 except ImportError:
     pass
 
-DB_PATH = os.environ.get("QUEUE_DB", os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "messages.db"))
+_BRIDGE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+_raw_db = os.environ.get("QUEUE_DB", "")
+DB_PATH = _raw_db if os.path.isabs(_raw_db) else os.path.join(_BRIDGE_DIR, _raw_db or "messages.db")
 
 
 def main():

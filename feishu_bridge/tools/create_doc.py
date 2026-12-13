@@ -15,7 +15,7 @@
     3. POST /docx/v1/documents/{doc_id}/blocks/{doc_id}/children
        分批写入，每批最多 50 个顶层块，每批间隔 0.4 秒。
     4. POST /drive/v1/permissions/{doc_id}/members?type=docx
-       {"member_type": "openid", "member_id": ..., "perm": "edit"}
+       {"member_type": "openid", "member_id": ..., "perm": "full_access"}
        把文档以编辑权限分享给发送者（默认本桥用户）；分享失败只告警，
        不影响文档本身。
 
@@ -440,14 +440,14 @@ def write_blocks(token: str, doc_id: str, blocks: list) -> tuple:
 
 
 def share_document(token: str, doc_id: str, share_to: str) -> None:
-    """把文档以编辑权限分享给指定 open_id；失败只告警，不影响主流程。"""
+    """把文档以 full_access 分享给指定 open_id；失败只告警，不影响主流程。"""
     try:
         api_request(
             "POST", f"/drive/v1/permissions/{doc_id}/members", token,
             "share document", params={"type": "docx"},
-            body={"member_type": "openid", "member_id": share_to, "perm": "edit"},
+            body={"member_type": "openid", "member_id": share_to, "perm": "full_access"},
             timeout=60)
-        print(f"shared to {share_to} (edit)")
+        print("shared to owner (full_access)")
     except FeishuError as exc:
         print(f"[warn] 自动分享失败，文档本身已创建："
               f"{format_error('share document', exc)}", file=sys.stderr)

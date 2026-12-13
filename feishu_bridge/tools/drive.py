@@ -60,6 +60,7 @@ from dotenv import load_dotenv
 from feishu_bridge.core.feishu_api import (BASE, FeishuError, api_request as _feishu_api_request,
                         fail_error, get_tenant_access_token)
 from feishu_bridge.core.path_guard import ensure_sendable
+from feishu_bridge.core.share_owner import grant_owner_full_access
 
 load_dotenv(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), ".env"))
 
@@ -173,6 +174,7 @@ def cmd_mkdir(token: str, args) -> None:
     data = api(token, "POST", "/drive/v1/files/create_folder",
                body=body, what="create folder")
     print(f"folder_token={data.get('token')}")
+    print(f"owner_full_access={grant_owner_full_access(token, data.get('token') or '', 'folder')}")
     print(f"  name={args.name}")
     if data.get("url"):
         print(f"  url={data.get('url')}")
@@ -265,6 +267,7 @@ def cmd_upload(token: str, args) -> None:
             sys.exit(1)
         result = import_as_docx(token, file_token, args.path, args.folder_token)
         print(f"imported doc_token={result.get('token')}")
+        print(f"owner_full_access={grant_owner_full_access(token, result.get('token') or '', 'docx')}")
         if result.get("url"):
             print(f"  url={result.get('url')}")
         print("说明：import 是新建 docx 再写内容（doc_type 参数被"

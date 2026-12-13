@@ -25,8 +25,9 @@ PER_RECORD_CHARS = 1500  # 单条 content/reply_text 各自上限
 
 
 def db_path() -> str:
-    return os.environ.get("QUEUE_DB") or os.path.join(
-        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "messages.db")
+    bridge = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    raw = os.environ.get("QUEUE_DB") or ""
+    return raw if os.path.isabs(raw) else os.path.join(bridge, raw or "messages.db")
 
 
 def _connect(path: str) -> sqlite3.Connection:
