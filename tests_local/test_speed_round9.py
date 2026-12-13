@@ -71,3 +71,14 @@ class TestGuardCoverage(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestAnomalyProbe(unittest.TestCase):
+    def test_summary_and_card(self):
+        import anomaly_probe
+        text, options = anomaly_probe.summarize("auth_expired")
+        self.assertIn("过期", text)
+        self.assertIn("解决办法", text)
+        self.assertEqual(options[0], "重跑授权")
+        card = anomaly_probe.reply_with_card("send_failed")
+        self.assertIn("选项：重发一次|先不发", card)

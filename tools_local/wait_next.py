@@ -313,6 +313,18 @@ def wait(timeout=900, interval=0.5, exclude_ids=(), path=None,
                  waited_s=int(clock() - started))
             if claim:
                 rows = send_auto_interim(rows, interim_fn)
+            # 异常探针：send_failed 行带总结+重发选项，
+            # agent 回复时附总结并弹卡让机主点选重发。
+            for i, r in enumerate(rows):
+                if r.get("status") == "send_failed":
+                    try:
+                        import anomaly_probe
+                        text, options = anomaly_probe.record(
+                            "send_failed", f"row {r['id']}")
+                        rows[i] = {**r, "anomaly_summary": text,
+                                   "resend_options": options}
+                    except Exception:  # noqa: BLE001
+                        pass
             # 上下文防膨胀计数：达到上限在首行标 rollover，
             # 守窗 agent 处理完本轮后按 prompt 滚动交接。
             try:
