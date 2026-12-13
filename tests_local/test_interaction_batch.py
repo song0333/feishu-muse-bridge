@@ -86,7 +86,7 @@ class LinkCardTest(unittest.TestCase):
 
     def test_github_pr_and_api_failure_fallback(self):
         api = {"title": "Fix streaming", "state": "open",
-               "user": {"login": "song0333"}}
+               "user": {"login": "octocat"}}
         with mock.patch.object(link_card, "_fetch_json",
                                return_value=api):
             meta = link_card.fetch_link_meta(
