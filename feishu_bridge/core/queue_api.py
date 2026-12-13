@@ -28,6 +28,7 @@ reply_text 非字符串/空/超 20000 字符、id 非纯数字都返回 400。
 
 import hmac
 import json
+import secrets
 import os
 import sqlite3
 import sys
@@ -45,13 +46,20 @@ except ImportError:
 
 
 from feishu_bridge.core.feishu_api import (FeishuError, api_request, get_tenant_access_token,
-                        is_retryable_send_error, send_text_message)
-from feishu_bridge.core.feishu_util import (DEFAULT_TEXT_CHUNK_LIMIT, chunk_text, make_uuid,
-                         normalize_markdown_links, parse_target)
+                        is_retryable_send_error, reply_message, send_text_message)
+from feishu_bridge.core.feishu_util import (DEFAULT_TEXT_CHUNK_LIMIT, chunk_text,
+                         is_short_link_share, make_uuid,
+                         normalize_text_link_share, parse_target,
+                         strip_markdown)
+from feishu_bridge.core.guard import (ensure_mentions_allowed,
+                                    ensure_outbound_target, sender_allowed,
+                                    tighten_permissions)
 from feishu_bridge.tools.mention import (BOT_OPEN_ID, MentionTarget,
                      attach_mentions_first_chunk_only)
 
-DB_PATH = os.environ.get("QUEUE_DB", os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "messages.db"))
+_BRIDGE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+_raw_db = os.environ.get("QUEUE_DB", "")
+DB_PATH = _raw_db if os.path.isabs(_raw_db) else os.path.join(_BRIDGE_DIR, _raw_db or "messages.db")
 HOST = os.environ.get("QUEUE_API_HOST", "127.0.0.1")
 PORT = int(os.environ.get("QUEUE_API_PORT", "8765"))
 API_KEY = os.environ.get("QUEUE_API_KEY", "")
@@ -120,6 +128,30 @@ def ensure_columns(conn):
             # 重试耗尽失败告知已发送标记，与
             # gateway.init_db 同款。
             ("failure_notified", "ALTER TABLE messages ADD COLUMN failure_notified INTEGER DEFAULT 0"),
+            # Marley P0-3：claim 围栏令牌 + 回复 mentions 存档（重试续发同分块）。
+            ("claim_token", "ALTER TABLE messages ADD COLUMN claim_token TEXT DEFAULT ''"),
+            ("reply_mentions", "ALTER TABLE messages ADD COLUMN reply_mentions TEXT DEFAULT ''"),
+            # 处理中卡片（2026-12-13）：卡片 id/状态/进度节流，
+            # 与 gateway.init_db、core.progress_card 同款。
+            ("progress_card_message_id", "ALTER TABLE messages ADD COLUMN progress_card_message_id TEXT DEFAULT ''"),
+            ("progress_card_state", "ALTER TABLE messages ADD COLUMN progress_card_state TEXT DEFAULT ''"),
+            ("progress_updates", "ALTER TABLE messages ADD COLUMN progress_updates INTEGER DEFAULT 0"),
+            ("progress_last_at_ms", "ALTER TABLE messages ADD COLUMN progress_last_at_ms INTEGER DEFAULT 0"),
+            # CardKit 流式卡实体 id + sequence，与 gateway/core.progress_card 同款。
+            ("progress_card_entity_id", "ALTER TABLE messages ADD COLUMN progress_card_entity_id TEXT DEFAULT ''"),
+            ("progress_card_seq", "ALTER TABLE messages ADD COLUMN progress_card_seq INTEGER DEFAULT 0"),
+            # 延迟埋点（2026-12-13）：首次认领/开始回复/首帧上屏
+            # 毫秒时间戳，claimed_at 会被续租覆盖故另设 first_*。
+            ("first_claimed_at", "ALTER TABLE messages ADD COLUMN first_claimed_at INTEGER DEFAULT 0"),
+            ("reply_started_at", "ALTER TABLE messages ADD COLUMN reply_started_at INTEGER DEFAULT 0"),
+            ("first_frame_at", "ALTER TABLE messages ADD COLUMN first_frame_at INTEGER DEFAULT 0"),
+            ("worker_first_action_at", "ALTER TABLE messages ADD COLUMN worker_first_action_at INTEGER DEFAULT 0"),
+            ("worker_tool_at", "ALTER TABLE messages ADD COLUMN worker_tool_at INTEGER DEFAULT 0"),
+            ("worker_gen_done_at", "ALTER TABLE messages ADD COLUMN worker_gen_done_at INTEGER DEFAULT 0"),
+            ("ack_reaction_at_ms", "ALTER TABLE messages ADD COLUMN ack_reaction_at_ms INTEGER DEFAULT 0"),
+            ("interim_count", "ALTER TABLE messages ADD COLUMN interim_count INTEGER DEFAULT 0"),
+            ("interim_last_at_ms", "ALTER TABLE messages ADD COLUMN interim_last_at_ms INTEGER DEFAULT 0"),
+            ("interim_text", "ALTER TABLE messages ADD COLUMN interim_text TEXT DEFAULT ''"),
         ):
             if col not in cols:
                 try:
@@ -164,6 +196,16 @@ def ensure_columns(conn):
             """
         )
         # 改进方案 D2：/clear 的上下文截断点，与 gateway.init_db 同款。
+        # 引用还原本地缓存（2026-12-13），与 gateway.init_db 同款。
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS sent_message_cache (
+                message_id TEXT PRIMARY KEY,
+                text TEXT NOT NULL DEFAULT '',
+                created_at_ms INTEGER NOT NULL DEFAULT 0
+            )
+            """
+        )
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS chat_context_cutoff (
@@ -204,11 +246,25 @@ def parse_reply_mentions(payload) -> list:
 
 
 def build_reply_chunks(reply_text: str, mentions) -> list:
-    """回复发送前的统一处理：链接规范化 → 分块 → @ 只挂首块。"""
-    normalized = normalize_markdown_links(reply_text or "")
+    """纯文本气泡分块：先剥离 markdown 符号（回落气泡绝不
+    露 **/`/链接语法，快路径回复同走此路）→ 分块 → @ 首块。"""
+    # 短说明+链接：普通 text、裸 URL 独占一行（原生预览），
+    # 不走 post/markdown，防蓝色标题展开（2026-12-13 截图）。
+    if is_short_link_share(reply_text or ""):
+        normalized = normalize_text_link_share(reply_text or "")
+    else:
+        normalized = strip_markdown(reply_text or "")
     chunks = chunk_text(normalized, limit=DEFAULT_TEXT_CHUNK_LIMIT,
                         mode="newline")
     return attach_mentions_first_chunk_only(chunks, mentions, card=False)
+
+
+def _reply_chunks(reply_text, mentions):
+    """短正文+选项时气泡只发正文，选项标记不进气泡。"""
+    from feishu_bridge.core import progress_card
+    short = progress_card.short_text_options(reply_text)
+    return build_reply_chunks(short[0] if short else reply_text,
+                              mentions)
 
 
 def _remove_ack_reaction_bg(row_id: int, message_id: str,
@@ -246,8 +302,195 @@ def _remove_ack_reaction_bg(row_id: int, message_id: str,
                      name="ack-reaction-remove").start()
 
 
+def _cache_sent_card(card_message_id, reply_text):
+    """答案卡发出后落本地缓存，引用该卡时 gateway 先查本地
+    还原正文（实体 content 只有 card_id）。失败静默。"""
+    if not card_message_id:
+        return
+    try:
+        from feishu_bridge.core.gateway import cache_sent_message
+        cache_sent_message(card_message_id, reply_text or "",
+                           db_path=DB_PATH)
+    except Exception:  # noqa: BLE001 - 缓存失败不阻塞回复
+        pass
+
+
+def _patch_final_best_effort(card_message_id, reply_text, row_id):
+    """流式定稿后 PATCH 终卡（动作行/追问/折叠）；失败不丢
+    答案（流式正文已在卡上），只记日志。"""
+    try:
+        from feishu_bridge.core import progress_card
+        progress_card.patch_final_answer(
+            card_message_id, reply_text, row_id)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[api] final card patch failed id={row_id}: "
+              f"{type(exc).__name__} code={getattr(exc, 'code', '')}")
+
+
+def _try_send_post_bubble(row_id, chat_id, open_id, reply_text,
+                          mentions, start, card_state="",
+                          reply_to=""):
+    """中长结构化回复先试 post 富文本气泡。返回 (sent, msg_id)。
+
+    不合判定/带 mentions/已发分块/已有 active 卡时不试；
+    发送失败回落答案卡/文本，不丢答案。uuid 按行+正文稳定
+    生成，重试不双发。
+    """
+    if mentions or start or card_state == "active":
+        return False, ""
+    from feishu_bridge.core import post_bubble
+    body = post_bubble.post_body(reply_text)
+    if body is None:
+        return False, ""
+    try:
+        msg_id = post_bubble.send_post_bubble(
+            chat_id, open_id or "", reply_text, reply_to=reply_to,
+            uuid=make_uuid(f"q{row_id}", 0, body))
+    except Exception as exc:  # noqa: BLE001（回落卡片/文本）
+        print(f"[api] post bubble failed id={row_id}: "
+              f"{type(exc).__name__} code={getattr(exc, 'code', '')}")
+        return False, ""
+    if not msg_id:
+        return False, ""
+    _cache_sent_card(msg_id, reply_text)
+    print(f"[api] post bubble id={row_id} chars={len(body)}")
+    return True, msg_id
+
+
+def _try_patch_answer_card(row_id, card_message_id, card_state,
+                           reply_text, mentions, start,
+                           chat_id="", open_id="", reply_to=""):
+    """答案卡片终态（2026-12-13 形态调整）。返回 (via_card, card_id)。
+
+    新形态：无处理中卡时，结构化/长回复回复时才新建流式卡
+    （首帧即首句结论）；短闲聊走文本气泡。旧形态兼容：已有
+    active 卡仍同卡流式/PATCH 收尾。回落文本的情形：带
+    mentions、已有文本分块发出（start>0）、超卡片上限、共用
+    旧卡还有未完成行、建卡/推送/PATCH 失败（card_id 带回供
+    收尾改「已回复」，答案走文本不丢失）。"""
+    if mentions or start:
+        return False, card_message_id
+    from feishu_bridge.core import progress_card, streaming_card
+    display_text, _f, _t = progress_card.extract_answer_markers(
+        reply_text or "")
+    # 短说明+链接优先普通 text（裸 URL 独占一行+原生预览），
+    # 不进 post/答案卡；带选项等终卡标记时仍走卡。
+    if is_short_link_share(display_text) \
+            and not progress_card.final_card_needed(reply_text):
+        return False, card_message_id
+    if not progress_card.answer_fits_card(display_text):
+        return False, card_message_id
+    if card_message_id and card_state == "active":
+        conn = _connect()
+        try:
+            if progress_card.sharing_unfinished(
+                    conn, card_message_id, row_id):
+                return False, card_message_id
+            try:
+                stats = progress_card.stream_answer_card(
+                    conn, card_message_id, display_text)
+                if stats is not None:
+                    print(f"[api] stream answer id={row_id} "
+                          f"steps={stats['steps']} "
+                          f"calls={stats['calls']}")
+                    _cache_sent_card(card_message_id, reply_text)
+                    _patch_final_best_effort(
+                        card_message_id, reply_text, row_id)
+                    return True, card_message_id
+            except Exception as exc:  # noqa: BLE001（回落 PATCH）
+                print(f"[api] stream answer failed id={row_id}: "
+                      f"{type(exc).__name__} "
+                      f"code={getattr(exc, 'code', '')}")
+        finally:
+            conn.close()
+        try:
+            progress_card.patch_answer(card_message_id, display_text)
+            _cache_sent_card(card_message_id, reply_text)
+            _patch_final_best_effort(card_message_id, reply_text,
+                                     row_id)
+            return True, card_message_id
+        except Exception as exc:  # noqa: BLE001（回落文本）
+            print(f"[api] progress card PATCH failed id={row_id}: {exc}")
+            return False, card_message_id
+    # 普通文本+极简选项卡：短正文不进答案卡，交回文本路径
+    # 先发气泡、再跟按钮卡（见 _send_text_reply）。
+    if progress_card.short_text_options(reply_text):
+        return False, card_message_id
+    # 新形态：回复时新建流式卡（短闲聊不建卡走气泡）。
+    if not streaming_card.wants_streaming_card(display_text) \
+            and not progress_card.final_card_needed(reply_text):
+        return False, card_message_id
+    conn = _connect()
+    try:
+        stats = progress_card.stream_new_answer_card(
+            conn, row_id, chat_id, open_id, display_text,
+            reply_to=reply_to)
+        print(f"[api] stream new card id={row_id} "
+              f"steps={stats['steps']} calls={stats['calls']}")
+        _cache_sent_card(stats["card_message_id"], reply_text)
+        _patch_final_best_effort(stats["card_message_id"],
+                                 reply_text, row_id)
+        return True, stats["card_message_id"]
+    except Exception as exc:  # noqa: BLE001（回落文本，不丢答案）
+        print(f"[api] stream new card failed id={row_id}: "
+              f"{type(exc).__name__} "
+              f"code={getattr(exc, 'code', '')}")
+        return False, getattr(exc, "card_message_id",
+                              card_message_id)
+    finally:
+        conn.close()
+
+
+def _send_text_reply(row_id, chat_id, open_id, reply_text, chunks,
+                     start=0, reply_to="", send_fn=None):
+    """文本路径发送；短正文+选项时正文气泡后跟极简选项卡。
+
+    返回 (sent, sent_count, error, options_card_id)。选项卡
+    发送失败时 sent=False 且 sent_count=len(chunks)，重试只
+    补发选项卡（uuid 幂等），不重复正文。send_fn 供重试
+    路径注入替身，签名同 send_reply_to_feishu。"""
+    send = send_fn or send_reply_to_feishu
+    sent, sent_count, error = send(
+        chat_id, chunks, start=start, uuid_scope=f"q{row_id}",
+        reply_to=reply_to)
+    if not sent:
+        return sent, sent_count, error, ""
+    from feishu_bridge.core import progress_card
+    short = progress_card.short_text_options(reply_text)
+    if not short:
+        return True, sent_count, "", ""
+    _body, options = short
+    try:
+        card_id = progress_card.send_options_only_card(
+            chat_id, open_id or "", row_id, options,
+            uuid=make_uuid(f"options{row_id}", 0, chat_id or ""))
+    except Exception as exc:  # noqa: BLE001（正文已发，只重试卡）
+        print(f"[api] options card failed id={row_id}: "
+              f"{type(exc).__name__} code={getattr(exc, 'code', '')}")
+        return False, len(chunks), str(exc), ""
+    _cache_sent_card(card_id, reply_text)
+    return True, len(chunks), "", card_id
+
+
+def _finish_progress_card(card_message_id, via_card):
+    """回复已发出后收尾处理中卡：PATCH 成功标 done；文本回落
+    则 best-effort 把卡改成「已回复」提示并标 fallback。"""
+    if not card_message_id:
+        return
+    from feishu_bridge.core import progress_card
+    if not via_card:
+        progress_card.patch_done_notice(card_message_id)
+    conn = _connect()
+    try:
+        progress_card.mark_card_state(
+            conn, card_message_id, "done" if via_card else "fallback")
+    finally:
+        conn.close()
+
+
 def send_reply_to_feishu(chat_id: str, chunks, start: int = 0,
-                         uuid_scope: str | None = None) -> tuple:
+                         uuid_scope: str | None = None,
+                         reply_to: str = "") -> tuple:
     """从第 start 块起依次发出各分块（断点续发，#2）。
 
     返回 (sent_all, sent_count, error_text)，其中 sent_count 是绝对
@@ -264,6 +507,24 @@ def send_reply_to_feishu(chat_id: str, chunks, start: int = 0,
     if not receive_id:
         return False, start, f"无效的目标 id：{chat_id!r}"
     sent = start
+    # 出站引用：首块走 reply 接口引用原消息（连发合并时
+    # reply_to 为批次最后一条的 message_id）；失败回落普通
+    # 发送同块（uuid 幂等防双发），不丢答案。续发 start>0
+    # 时首块已发过，不再引用。
+    if reply_to and start == 0 and chunks:
+        uuid = (make_uuid(uuid_scope, 0, chunks[0])
+                if uuid_scope else None)
+        try:
+            reply_message(
+                get_tenant_access_token(), reply_to, "text",
+                json.dumps({"text": chunks[0]}, ensure_ascii=False),
+                uuid=uuid)
+            sent = 1
+            start = 1
+        except Exception as exc:  # noqa: BLE001（回落普通发送）
+            print(f"[api] reply quote failed, fallback send: "
+                  f"{type(exc).__name__} "
+                  f"code={getattr(exc, 'code', '')}")
     try:
         if receive_id_type == "chat_id":
             from feishu_bridge.core.gateway import send_text
@@ -336,6 +597,9 @@ def _notify_send_failure(row_id: int, chat_id: str, reply_text: str) -> None:
         text = (f"这条回复发送失败，已重试多次仍未成功：{excerpt}……"
                 "请检查后重发一次。")
     try:
+        # Marley P1-2：失败告知也过出站目标白名单；目标不在名单内时
+        # 不发（行本身来自白名单发送者时 DM 应已配置，配错宁可不发）。
+        ensure_outbound_target(chat_id)
         from feishu_bridge.core.gateway import send_text
         send_text(chat_id, text)
     except Exception as exc:  # noqa: BLE001（发送失败留给 worker 汇报）
@@ -357,17 +621,23 @@ def _give_up(row_id: int, chat_id: str, reply_text: str) -> None:
 
 
 def _retry_one(row_id: int, send_fn, now: int):
-    """重试一行 send_failed。返回 (attempted, done, gave_up)。"""
+    """重试一行 send_failed。返回 (attempted, done, gave_up)。
+
+    Marley P0-3：重试发送同样走围栏——先 CAS send_failed->sending
+    并写入本次 retry token，worker 此时 claim 拿 409、旧 token 的
+    reply 被拒；终态 UPDATE 全部带 status='sending' AND
+    claim_token=token 条件，杜绝与 worker 并发双发/状态回打。
+    """
+    token = secrets.token_hex(16)
     conn = _connect()
     try:
-        # 租约：60 秒内只有拿到租约的一方发送；first_attempt_at 为 0
-        # 的老行在这里补成 now（1 小时窗口从被重试线程首次见到算起）。
         cur = conn.execute(
-            "UPDATE messages SET retry_at=?, "
+            "UPDATE messages SET status='sending', claim_token=?, "
+            "claimed_at=?, retry_at=?, "
             "first_attempt_at=CASE WHEN first_attempt_at IS NULL "
             "OR first_attempt_at=0 THEN ? ELSE first_attempt_at END "
             "WHERE id=? AND status='send_failed' AND retry_at<=?",
-            (now + 60, now, row_id, now),
+            (token, now, now + 60, now, row_id, now),
         )
         conn.commit()
         if cur.rowcount != 1:
@@ -375,65 +645,98 @@ def _retry_one(row_id: int, send_fn, now: int):
         row = conn.execute(
             "SELECT status, chat_id, reply_text, sent_chunks, "
             "send_attempts, first_attempt_at, message_id, "
-            "ack_reaction_id FROM messages WHERE id=?",
+            "ack_reaction_id, reply_mentions, "
+            "progress_card_message_id, progress_card_state, open_id "
+            "FROM messages WHERE id=?",
             (row_id,),
         ).fetchone()
     finally:
         conn.close()
-    if not row or row[0] != "send_failed":
+    if not row or row[0] != "sending":
         return False, False, False
     (_status, chat_id, reply_text, sent_chunks, attempts,
-     first_attempt_at, message_id, ack_reaction_id) = row
-    # 超过 1 小时：不再重试，交 agent（hook 下轮唤醒）+ 发失败告知。
-    if first_attempt_at and now - first_attempt_at > RETRY_WINDOW_SECS:
-        _give_up(row_id, chat_id, reply_text)
-        return True, False, True
-    if (attempts or 0) >= RETRY_MAX_ATTEMPTS:
-        _give_up(row_id, chat_id, reply_text)
-        return True, False, True
-    chunks = build_reply_chunks(reply_text, [])
-    sent, sent_count, error = send_fn(
-        chat_id, chunks, start=sent_chunks or 0,
-        uuid_scope=f"q{row_id}")
-    conn = _connect()
-    try:
-        if sent:
-            cur = conn.execute(
-                "UPDATE messages SET status='done', send_error='', "
-                "sent_chunks=?, reply_text=?, replied_at=? WHERE id=? "
-                "AND status='send_failed'",
-                (len(chunks), reply_text, int(time.time() * 1000), row_id),
-            )
+     first_attempt_at, message_id, ack_reaction_id, reply_mentions,
+     progress_card_id, progress_card_state, row_open_id) = row
+
+    def _finish(sql, params):
+        conn = _connect()
+        try:
+            cur = conn.execute(sql, params)
             conn.commit()
-            if cur.rowcount == 1:
-                # 与 /reply 成功路径一致：后台线程删 Typing。
-                _remove_ack_reaction_bg(row_id, message_id or "",
-                                        ack_reaction_id or "")
-                return True, True, False
-            # 已被另一方先标 done：本次发送已无法撤回，A2 的 uuid
-            # 保证飞书侧只有一条。
-            print(f"[retry] row {row_id} already done by another worker")
-            return True, True, False
-        new_attempts = (attempts or 0) + 1
-        if not is_retryable_send_error(error):
-            needs_agent, delay = 1, 0
-        elif new_attempts >= RETRY_MAX_ATTEMPTS:
-            needs_agent, delay = 1, 0
+            return cur.rowcount
+        finally:
+            conn.close()
+
+    # 超过 1 小时 / 次数耗尽：回 send_failed + needs_agent，交 agent。
+    if ((first_attempt_at and now - first_attempt_at > RETRY_WINDOW_SECS)
+            or (attempts or 0) >= RETRY_MAX_ATTEMPTS):
+        _finish(
+            "UPDATE messages SET status='send_failed', claim_token='', "
+            "needs_agent=1 WHERE id=? AND status='sending' "
+            "AND claim_token=?", (row_id, token))
+        _notify_send_failure(row_id, chat_id, reply_text)
+        return True, False, True
+    # 用存档 mentions 重建分块，保证与首次发送分块边界一致（P1-12）。
+    try:
+        saved = json.loads(reply_mentions or "[]")
+    except (ValueError, TypeError):
+        saved = []
+    mentions = [MentionTarget(open_id=m.get("open_id", ""),
+                              name=m.get("name", ""))
+                for m in saved if isinstance(m, dict) and m.get("open_id")]
+    chunks = _reply_chunks(reply_text, mentions)
+    # 中长结构化先试 post 气泡，失败回落卡片/文本续发。
+    via_post, _post_id = _try_send_post_bubble(
+        row_id, chat_id, row_open_id or "", reply_text, mentions,
+        sent_chunks or 0, card_state=progress_card_state or "",
+        reply_to=message_id or "")
+    via_card = False
+    if not via_post:
+        via_card, progress_card_id = _try_patch_answer_card(
+            row_id, progress_card_id or "", progress_card_state or "",
+            reply_text, mentions, sent_chunks or 0,
+            chat_id=chat_id, open_id=row_open_id or "",
+            reply_to=message_id or "")
+    if via_post or via_card:
+        sent, sent_count, error = True, len(chunks), ""
+    else:
+        sent, sent_count, error, options_card_id = _send_text_reply(
+            row_id, chat_id, row_open_id or "", reply_text, chunks,
+            start=sent_chunks or 0, reply_to=message_id or "",
+            send_fn=send_fn)
+        if options_card_id:
+            progress_card_id, via_card = options_card_id, True
+    if sent:
+        changed = _finish(
+            "UPDATE messages SET status='done', send_error='', "
+            "claim_token='', sent_chunks=?, reply_text=?, replied_at=? "
+            "WHERE id=? AND status='sending' AND claim_token=?",
+            (len(chunks), reply_text, int(time.time() * 1000),
+             row_id, token))
+        if changed == 1:
+            _remove_ack_reaction_bg(row_id, message_id or "",
+                                    ack_reaction_id or "")
+            _finish_progress_card(progress_card_id or "", via_card)
         else:
-            needs_agent, delay = 0, retry_delay_secs(new_attempts)
-        conn.execute(
-            "UPDATE messages SET send_error=?, sent_chunks=?, "
-            "send_attempts=?, retry_at=?, needs_agent=? WHERE id=?",
-            (error, sent_count, new_attempts, now + delay,
-             needs_agent, row_id),
-        )
-        conn.commit()
-        if needs_agent:
-            # 重试耗尽（不可重试错误或第 8 次失败）：发失败告知。
-            _notify_send_failure(row_id, chat_id, reply_text)
-        return True, False, bool(needs_agent)
-    finally:
-        conn.close()
+            print(f"[retry] row {row_id} fence lost after send")
+        return True, True, False
+    new_attempts = (attempts or 0) + 1
+    if not is_retryable_send_error(error):
+        needs_agent, delay = 1, 0
+    elif new_attempts >= RETRY_MAX_ATTEMPTS:
+        needs_agent, delay = 1, 0
+    else:
+        needs_agent, delay = 0, retry_delay_secs(new_attempts)
+    _finish(
+        "UPDATE messages SET status='send_failed', claim_token='', "
+        "send_error=?, sent_chunks=?, send_attempts=?, retry_at=?, "
+        "needs_agent=? WHERE id=? AND status='sending' "
+        "AND claim_token=?",
+        (error, sent_count, new_attempts, now + delay,
+         needs_agent, row_id, token))
+    if needs_agent:
+        _notify_send_failure(row_id, chat_id, reply_text)
+    return True, False, bool(needs_agent)
 
 
 def retry_failed_replies(send_fn=None, now=None):
@@ -470,6 +773,56 @@ def retry_failed_replies(send_fn=None, now=None):
         sent_ok += 1 if done else 0
         given_up += 1 if gave_up else 0
     return attempted, sent_ok, given_up
+
+
+# 自动续租（2026-12-13 卡住误报修复）：长任务生成中 worker
+# 阻塞在工具调用里，没法自觉每 2 分钟 renew，租约 300 秒
+# 过期会被 hook 回收回 new、可能双处理。queue_api 后台每
+# 60 秒给 processing 行续 claimed_at，不靠 worker 自觉；
+# 上限封顶防僵尸行永久占位：媒体/长任务 30 分钟、普通
+# 15 分钟，超上限停续，hook 按租约过期回收。
+AUTO_RENEW_INTERVAL_SECS = 60
+AUTO_RENEW_LONG_CAP_SECS = 1800
+AUTO_RENEW_NORMAL_CAP_SECS = 900
+
+
+def auto_renew_once(now=None):
+    """扫一轮 processing 行自动续租，返回续租行数。"""
+    from feishu_bridge.core.task_kind import is_long_task
+    now = int(now if now is not None else time.time())
+    conn = _connect()
+    renewed = 0
+    try:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)")}
+        if "first_claimed_at" not in cols:
+            return 0
+        rows = conn.execute(
+            "SELECT id, content, first_claimed_at, claimed_at "
+            "FROM messages WHERE status='processing'").fetchall()
+        for row_id, content, first_ms, claimed_at in rows:
+            start = (first_ms / 1000) if first_ms else (claimed_at or now)
+            cap = (AUTO_RENEW_LONG_CAP_SECS if is_long_task(content)
+                   else AUTO_RENEW_NORMAL_CAP_SECS)
+            if now - start > cap:
+                continue
+            cur = conn.execute(
+                "UPDATE messages SET claimed_at=? "
+                "WHERE id=? AND status='processing'", (now, row_id))
+            renewed += cur.rowcount
+        conn.commit()
+    finally:
+        conn.close()
+    return renewed
+
+
+def auto_renew_loop(stop_event, interval=AUTO_RENEW_INTERVAL_SECS):
+    """daemon 线程：每 interval 秒自动续租一轮，异常不杀线程。"""
+    while not stop_event.is_set():
+        try:
+            auto_renew_once()
+        except Exception as exc:  # noqa: BLE001
+            print(f"[auto-renew] sweep failed: {exc}")
+        stop_event.wait(interval)
 
 
 def retry_loop(stop_event, send_fn=None,
@@ -516,7 +869,10 @@ class Handler(BaseHTTPRequestHandler):
                     "SELECT * FROM messages WHERE status IN ('new', 'send_failed') "
                     "ORDER BY id ASC LIMIT 50"
                 )
-                return self._json(200, {"messages": rows_to_dicts(cur)})
+                msgs = rows_to_dicts(cur)
+                for _m in msgs:
+                    _m.pop("claim_token", None)  # 围栏令牌不外泄给其它 worker
+                return self._json(200, {"messages": msgs})
             return self._json(404, {"error": "not found"})
         finally:
             conn.close()
@@ -539,71 +895,147 @@ class Handler(BaseHTTPRequestHandler):
             return None, {"error": "JSON body must be an object"}
         return payload, None
 
+    @staticmethod
+    def _token_ok(given, stored) -> bool:
+        return bool(given) and bool(stored) and hmac.compare_digest(
+            str(given), str(stored))
+
     def do_POST(self):
         if not self._auth():
             return self._json(401, {"error": "unauthorized"})
         parts = urlparse(self.path).path.strip("/").split("/")
-        # POST /queue/<id>/claim（#3）：原子认领，防两个 worker 重复回复。
-        # 不做同会话串行：长任务会堵住整个会话。同一会话的多条消息
-        # 可以同时被不同 worker 认领、并行处理，回复顺序不保证与消息
-        # 顺序一致；各行靠 claim 租约（300 秒 + renew）防重复。
-        if len(parts) == 3 and parts[0] == "queue" and parts[2] == "claim":
-            if not parts[1].isdigit():
-                return self._json(400, {"error": "invalid id"})
+        if len(parts) != 3 or parts[0] != "queue":
+            return self._json(404, {"error": "not found"})
+        if not parts[1].isdigit():
+            return self._json(400, {"error": "invalid id"})
+        row_id = int(parts[1])
+        action = parts[2]
+
+        # POST /queue/<id>/claim：原子认领 + 发围栏令牌（Marley P0-3）。
+        # 令牌只在本次响应里给认领者，renew/release/reply/card-done
+        # 必须带回同一令牌；租约过期被回收后旧令牌自动失效。
+        if action == "claim":
+            token = secrets.token_hex(16)
             conn = _connect()
             try:
                 row = conn.execute(
-                    "SELECT id FROM messages WHERE id=?",
-                    (parts[1],)
+                    "SELECT id FROM messages WHERE id=?", (row_id,)
                 ).fetchone()
                 if not row:
                     return self._json(404, {"error": "message not found"})
+                # 里程碑自动推导（速度第四轮）：first_action 不再靠
+                # prompt 打点（实测样本为 0），claim 成功即记；
+                # gen_done 在 /reply CAS 时记，prompt 只需工具前
+                # 打一次 tool。
+                _now_ms = int(time.time() * 1000)
                 cur = conn.execute(
                     "UPDATE messages SET status='processing', "
-                    "claimed_at=? WHERE id=? "
+                    "claimed_at=?, first_claimed_at=CASE WHEN "
+                    "COALESCE(first_claimed_at,0)=0 THEN ? ELSE "
+                    "first_claimed_at END, "
+                    "worker_first_action_at=CASE WHEN "
+                    "COALESCE(worker_first_action_at,0)=0 THEN ? ELSE "
+                    "worker_first_action_at END, claim_token=? WHERE id=? "
                     "AND status IN ('new', 'send_failed')",
-                    (int(time.time()), parts[1]),
+                    (int(time.time()), _now_ms, _now_ms, token, row_id),
                 )
                 conn.commit()
                 if cur.rowcount == 0:
                     return self._json(409, {"error": "already claimed or replied"})
                 return self._json(200, {"ok": True, "id": parts[1],
-                                        "status": "processing"})
+                                        "status": "processing",
+                                        "claim_token": token})
             finally:
                 conn.close()
-        # POST /queue/<id>/renew（K）：长任务续认领——仅当 status='processing'
-        # 时把 claimed_at 刷新为 now，防 hook 的认领超时把活着的 worker
-        # 的行放回 new。行不存在 404；非 processing 状态 409。
-        if len(parts) == 3 and parts[0] == "queue" and parts[2] == "renew":
-            if not parts[1].isdigit():
-                return self._json(400, {"error": "invalid id"})
+
+        payload, err = self._read_json_body()
+        if err is not None:
+            return self._json(400, err)
+        given_token = payload.get("claim_token", "")
+
+        # POST /queue/<id>/milestone：worker 内部分段埋点
+        # （first_action/tool/gen_done），带令牌、只记首次。
+        if action == "milestone":
+            col = {"first_action": "worker_first_action_at",
+                   "tool": "worker_tool_at",
+                   "gen_done": "worker_gen_done_at"}.get(
+                       str(payload.get("name") or ""))
+            if not col:
+                return self._json(400, {"error": "unknown milestone"})
             conn = _connect()
             try:
                 row = conn.execute(
-                    "SELECT id FROM messages WHERE id=?", (parts[1],)
-                ).fetchone()
+                    "SELECT status, claim_token FROM messages WHERE id=?",
+                    (row_id,)).fetchone()
                 if not row:
                     return self._json(404, {"error": "message not found"})
-                cur = conn.execute(
-                    "UPDATE messages SET claimed_at=? "
-                    "WHERE id=? AND status='processing'",
-                    (int(time.time()), parts[1]),
-                )
+                if row[0] != "processing" or not self._token_ok(given_token, row[1]):
+                    return self._json(409, {"error": "not processing or stale claim_token"})
+                conn.execute(
+                    f"UPDATE messages SET {col}=CASE WHEN "
+                    f"COALESCE({col},0)=0 THEN ? ELSE {col} END "
+                    "WHERE id=? AND status='processing' AND claim_token=?",
+                    (int(time.time() * 1000), row_id, row[1]))
                 conn.commit()
-                if cur.rowcount == 0:
-                    return self._json(409, {"error": "not processing"})
+                return self._json(200, {"ok": True, "id": parts[1],
+                                        "milestone": payload.get("name")})
+            finally:
+                conn.close()
+
+        # POST /queue/<id>/renew：带令牌续租。
+        if action == "renew":
+            conn = _connect()
+            try:
+                row = conn.execute(
+                    "SELECT status, claim_token FROM messages WHERE id=?",
+                    (row_id,)).fetchone()
+                if not row:
+                    return self._json(404, {"error": "message not found"})
+                if row[0] != "processing" or not self._token_ok(given_token, row[1]):
+                    return self._json(409, {"error": "not processing or stale claim_token"})
+                conn.execute(
+                    "UPDATE messages SET claimed_at=? WHERE id=? "
+                    "AND status='processing' AND claim_token=?",
+                    (int(time.time()), row_id, row[1]))
+                conn.commit()
                 return self._json(200, {"ok": True, "id": parts[1],
                                         "status": "processing"})
             finally:
                 conn.close()
-        # POST /queue/<id>/reply
-        if len(parts) == 3 and parts[0] == "queue" and parts[2] == "reply":
-            # 顺序：校验 → 404 检查 → 状态检查 → 发送（L6/#3）。
-            if not parts[1].isdigit():
-                return self._json(400, {"error": "invalid id"})
-            payload, err = self._read_json_body()
-            if err is not None:
-                return self._json(400, err)
+
+        # POST /queue/<id>/release：带令牌放回 new；非 processing 幂等 ok。
+        if action == "release":
+            conn = _connect()
+            try:
+                row = conn.execute(
+                    "SELECT status, claim_token FROM messages WHERE id=?",
+                    (row_id,)).fetchone()
+                if not row:
+                    return self._json(404, {"error": "message not found"})
+                if row[0] == "processing":
+                    if not self._token_ok(given_token, row[1]):
+                        return self._json(409, {"error": "stale claim_token"})
+                    if payload.get("reason") == "fast_path_failed":
+                        conn.execute(
+                            "UPDATE messages SET status='new', claimed_at=NULL,"
+                            " claim_token='', fast_path_failed_at=? WHERE id=? "
+                            "AND status='processing' AND claim_token=?",
+                            (int(time.time() * 1000), row_id, row[1]))
+                    else:
+                        conn.execute(
+                            "UPDATE messages SET status='new', claimed_at=NULL,"
+                            " claim_token='' WHERE id=? "
+                            "AND status='processing' AND claim_token=?",
+                            (row_id, row[1]))
+                    conn.commit()
+                return self._json(
+                    200, {"ok": True, "id": parts[1],
+                          "released": row[0] == "processing"})
+            finally:
+                conn.close()
+
+        # POST /queue/<id>/reply：令牌 + processing + CAS 到 sending 后才发。
+        if action == "reply":
             reply_text = payload.get("reply_text", "")
             if not isinstance(reply_text, str):
                 return self._json(400, {"error": "reply_text must be a string"})
@@ -611,161 +1043,309 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(400, {"error": "reply_text must not be empty"})
             if len(reply_text) > MAX_REPLY_CHARS:
                 return self._json(400, {"error": "reply_text too long"})
-            # P3a（R-F3-12）：快路径回复成功时写 handled_by='fast-path:<命令>'。
             handled_by = payload.get("handled_by", "")
             if not isinstance(handled_by, str):
                 return self._json(400, {"error": "handled_by must be a string"})
+            mentions = parse_reply_mentions(payload)
+            if len(mentions) > 10:
+                return self._json(400, {"error": "too many mentions"})
+            try:
+                ensure_mentions_allowed([t.open_id for t in mentions])
+            except ValueError as e:
+                return self._json(403, {"error": str(e)})
             conn = _connect()
             try:
                 row = conn.execute(
                     "SELECT chat_id, status, sent_chunks, reply_text, "
-                    "message_id, ack_reaction_id "
-                    "FROM messages WHERE id=?", (parts[1],)
-                ).fetchone()
+                    "message_id, ack_reaction_id, open_id, claim_token, "
+                    "progress_card_message_id, progress_card_state "
+                    "FROM messages WHERE id=?", (row_id,)).fetchone()
                 if not row:
                     return self._json(404, {"error": "message not found"})
                 (chat_id, status, sent_chunks, stored_reply, message_id,
-                 ack_reaction_id) = row
-                if status not in ("new", "processing", "send_failed"):
-                    # 已 done（或其它终态）：先查再发，绝不重复发送。
-                    return self._json(409, {"error": "already replied"})
+                 ack_reaction_id, row_open_id, stored_token,
+                 progress_card_id, progress_card_state) = row
+                if status != "processing" or not self._token_ok(given_token, stored_token):
+                    return self._json(409, {"error": "not claimed by this worker (stale or missing claim_token)"})
+                # silent：连发合并时被合并行只标 done 不发送
+                # （合并回复由另一行发出，处理中卡也由那行收尾）。
+                if payload.get("silent"):
+                    cur = conn.execute(
+                        "UPDATE messages SET status='done', send_error='', "
+                        "claim_token='', reply_text=?, replied_at=?, "
+                        "worker_gen_done_at=CASE WHEN "
+                        "COALESCE(worker_gen_done_at,0)=0 THEN ? ELSE "
+                        "worker_gen_done_at END "
+                        "WHERE id=? AND status='processing' "
+                        "AND claim_token=?",
+                        (reply_text, int(time.time() * 1000),
+                         int(time.time() * 1000),
+                         row_id, stored_token))
+                    conn.commit()
+                    if cur.rowcount == 0:
+                        return self._json(409, {"error": "claim lost before silent done"})
+                    _remove_ack_reaction_bg(row_id, message_id or "",
+                                            ack_reaction_id or "")
+                    return self._json(
+                        200, {"ok": True, "id": parts[1],
+                              "sent_to_feishu": False, "merged": True,
+                              "queued_reply": reply_text})
+                # 发送前复查合并（速度第三轮，借微信桥）：生成期间
+                # 同会话有未 claim 新行且本轮未合并过（merge_round
+                # <2）时不发送，返回 pending 提示 worker claim 后
+                # 合并重组再 reply（带 merge_round+1）；流式卡尚未
+                # 发出，不丢消息不双发。快路径/控制命令不合并。
+                merge_round = payload.get("merge_round") or 0
+                if not str(handled_by).startswith("fast-path") and \
+                        not (isinstance(merge_round, int)
+                             and merge_round >= 2):
+                    pending = conn.execute(
+                        "SELECT id, content FROM messages "
+                        "WHERE chat_id=? AND id!=? AND status='new' "
+                        "AND message_type='text' ORDER BY id ASC "
+                        "LIMIT 10", (chat_id, row_id)).fetchall()
+                    if pending:
+                        return self._json(409, {
+                            "ok": False, "error": "merge_pending",
+                            "sent_to_feishu": False,
+                            "merge_round": merge_round
+                            if isinstance(merge_round, int) else 0,
+                            "pending": [{"id": r[0],
+                                         "content": r[1]}
+                                        for r in pending]})
+                # 出站目标门：目标在白名单内，或本行来自白名单发送者
+                # （回复其所在会话）才放行。
+                try:
+                    ensure_outbound_target(chat_id)
+                except ValueError:
+                    if not sender_allowed(row_open_id):
+                        return self._json(403, {"error": "reply target not in allowlist"})
+                chunks = _reply_chunks(reply_text, mentions)
+                start = 0
+                if stored_reply == reply_text:
+                    start = min(sent_chunks or 0, len(chunks))
+                # CAS：processing -> sending，存回复与 mentions 供重试续发。
+                cur = conn.execute(
+                    "UPDATE messages SET status='sending', claimed_at=?, "
+                    "reply_started_at=?, "
+                    "worker_gen_done_at=CASE WHEN "
+                    "COALESCE(worker_gen_done_at,0)=0 THEN ? ELSE "
+                    "worker_gen_done_at END, "
+                    "reply_text=?, reply_mentions=? WHERE id=? "
+                    "AND status='processing' AND claim_token=?",
+                    (int(time.time()), int(time.time() * 1000),
+                     int(time.time() * 1000),
+                     reply_text,
+                     json.dumps([{"open_id": t.open_id, "name": t.name}
+                                 for t in mentions], ensure_ascii=False),
+                     row_id, stored_token))
+                conn.commit()
+                if cur.rowcount == 0:
+                    return self._json(409, {"error": "claim lost before send"})
             finally:
                 conn.close()
-            # 发回飞书：分块 + 链接规范化 + @ 只挂首块（见模块说明）。
-            # 先发后标 done；断点续发：上次失败已发的块不再重发。
-            mentions = parse_reply_mentions(payload)
-            chunks = build_reply_chunks(reply_text, mentions)
-            start = 0
-            if status == "send_failed" and stored_reply == reply_text:
-                start = min(sent_chunks or 0, len(chunks))
-            sent, sent_count, error = send_reply_to_feishu(
-                chat_id, chunks, start=start, uuid_scope=f"q{parts[1]}")
+            # 答案形态：中长结构化先试 post 气泡；长文/选项
+            # 新建流式卡首帧即结论（旧 active 卡同卡收尾），
+            # 短闲聊/失败回落文本。
+            via_post, _post_id = _try_send_post_bubble(
+                row_id, chat_id, row_open_id or "", reply_text,
+                mentions, start,
+                card_state=progress_card_state or "",
+                reply_to=message_id or "")
+            via_card = False
+            if not via_post:
+                via_card, progress_card_id = _try_patch_answer_card(
+                    row_id, progress_card_id or "",
+                    progress_card_state or "", reply_text, mentions,
+                    start, chat_id=chat_id,
+                    open_id=row_open_id or "",
+                    reply_to=message_id or "")
+            if via_post or via_card:
+                sent, sent_count, error = True, len(chunks), ""
+            else:
+                sent, sent_count, error, options_card_id = \
+                    _send_text_reply(
+                        row_id, chat_id, row_open_id or "",
+                        reply_text, chunks, start=start,
+                        reply_to=message_id or "")
+                if options_card_id:
+                    progress_card_id, via_card = options_card_id, True
             conn = _connect()
             try:
                 if not sent:
-                    print(f"[api] send to Feishu failed id={parts[1]}: {error}")
-                    # A3：记首次发送尝试时间（1 小时重试窗口从这里算）；
-                    # 不可重试的错误立刻标 needs_agent=1，hook 下轮直接唤醒
-                    # agent，不要等 8 次用完。
-                    needs_agent = (0 if is_retryable_send_error(error)
-                                   else 1)
+                    print(f"[api] send to Feishu failed id={row_id}: {error}")
+                    retryable = is_retryable_send_error(error)
+                    needs_agent = 0 if retryable else 1
+                    new_text = stored_reply != reply_text
+                    now = int(time.time())
+                    # 失败分支带围栏条件：绝不把已 done 的行打回。
                     conn.execute(
                         "UPDATE messages SET status='send_failed', "
-                        "send_error=?, sent_chunks=?, reply_text=?, "
-                        "first_attempt_at=CASE WHEN first_attempt_at IS NULL "
-                        "OR first_attempt_at=0 THEN ? ELSE first_attempt_at "
-                        "END, needs_agent=? WHERE id=?",
-                        (error, sent_count, reply_text, int(time.time()),
-                         needs_agent, parts[1]),
-                    )
+                        "claim_token='', send_error=?, sent_chunks=?, "
+                        "reply_text=?, needs_agent=?, "
+                        "send_attempts=CASE WHEN ? THEN 0 ELSE send_attempts END, "
+                        "failure_notified=CASE WHEN ? THEN 0 ELSE failure_notified END, "
+                        "first_attempt_at=CASE WHEN ? OR first_attempt_at IS NULL "
+                        "OR first_attempt_at=0 THEN ? ELSE first_attempt_at END, "
+                        "retry_at=? "
+                        "WHERE id=? AND status='sending' AND claim_token=?",
+                        (error, sent_count, reply_text, needs_agent,
+                         1 if new_text else 0, 1 if new_text else 0,
+                         1 if new_text else 0, now,
+                         now + (retry_delay_secs(1) if retryable else 0),
+                         row_id, stored_token))
                     conn.commit()
                     return self._json(
                         502, {"ok": False, "id": parts[1],
                               "sent_to_feishu": False,
                               "chunks": len(chunks), "sent_chunks": sent_count,
                               "send_error": error,
-                              "queued_reply": reply_text}
-                    )
+                              "queued_reply": reply_text})
                 if handled_by:
                     cur = conn.execute(
                         "UPDATE messages SET status='done', send_error='', "
-                        "sent_chunks=?, reply_text=?, replied_at=?,"
-                        " handled_by=? WHERE id=? "
-                        "AND status IN ('new', 'processing', 'send_failed')",
+                        "claim_token='', sent_chunks=?, reply_text=?, "
+                        "replied_at=?, handled_by=? WHERE id=? "
+                        "AND status='sending' AND claim_token=?",
                         (len(chunks), reply_text, int(time.time() * 1000),
-                         handled_by, parts[1]),
-                    )
+                         handled_by, row_id, stored_token))
                 else:
                     cur = conn.execute(
                         "UPDATE messages SET status='done', send_error='', "
-                        "sent_chunks=?, reply_text=?, replied_at=? WHERE id=? "
-                        "AND status IN ('new', 'processing', 'send_failed')",
+                        "claim_token='', sent_chunks=?, reply_text=?, "
+                        "replied_at=? WHERE id=? "
+                        "AND status='sending' AND claim_token=?",
                         (len(chunks), reply_text, int(time.time() * 1000),
-                         parts[1]),
-                    )
+                         row_id, stored_token))
                 conn.commit()
                 if cur.rowcount == 0:
-                    # 另一方已先标 done：本次发送已无法撤回，如实报告。
-                    print(f"[api] reply id={parts[1]} already done by another worker")
+                    print(f"[api] reply id={row_id} fence lost after send")
                     return self._json(
                         409, {"ok": False, "id": parts[1],
                               "sent_to_feishu": True,
                               "chunks": len(chunks), "sent_chunks": sent_count,
-                              "send_error": "already replied by another worker",
-                              "queued_reply": reply_text}
-                    )
-                # D1：回复成功后在后台线程删 Typing 表情。
-                _remove_ack_reaction_bg(int(parts[1]), message_id or "",
+                              "send_error": "claim lost after send",
+                              "queued_reply": reply_text})
+                conn.execute(
+                    "UPDATE messages SET first_frame_at=? WHERE id=? "
+                    "AND COALESCE(first_frame_at,0)=0",
+                    (int(time.time() * 1000), row_id))
+                conn.commit()
+                _remove_ack_reaction_bg(row_id, message_id or "",
                                         ack_reaction_id or "")
+                _finish_progress_card(progress_card_id or "", via_card)
+                # 本地镜像自动刷新：回复落库后节流触发后台刷，
+                # 不阻塞响应；FEISHU_MIRROR_AUTO=0 可关。
+                try:
+                    from feishu_bridge.core import mirror
+                    mirror.maybe_refresh_async(db_path=DB_PATH)
+                except Exception:
+                    pass
                 return self._json(
                     200, {"ok": True, "id": parts[1], "sent_to_feishu": True,
+                          "via_card": via_card, "via_post": via_post,
                           "chunks": len(chunks), "sent_chunks": sent_count,
-                          "send_error": "",
-                          "queued_reply": reply_text}
-                )
+                          "send_error": "", "queued_reply": reply_text})
             finally:
                 conn.close()
-        # POST /queue/<id>/release（P3b，D-F3-11）：
-        # 仅当 status='processing' 时置回 'new' 并清空 claimed_at；
-        # 行已是 new/done/send_failed 时直接返回 ok（幂等）。
-        # 请求体可选 {"reason": "fast_path_failed"}：写 fast_path_failed_at
-        # = now（毫秒）；分类器跳过非空的行，防放回后无限重试。
-        if len(parts) == 3 and parts[0] == "queue" and parts[2] == "release":
-            if not parts[1].isdigit():
-                return self._json(400, {"error": "invalid id"})
-            payload, err = self._read_json_body()
-            if err is not None:
-                return self._json(400, err)
+
+        # POST /queue/<id>/interim：长工具先回执（速度第四轮机制化）。
+        # 普通文本气泡发一句回执（2026-12-13 用户截图反馈：
+        # 回执卡片带引用框不如直接文本；card 参数已废弃忽略，
+        # 不建卡、不引用原消息），行保持 processing、claim 围栏
+        # 不变，终答仍走 /reply 定稿。防双发：原子占槽（同文案
+        # 重复调用直接 deduped、每行至多 3 条、间隔 >=15 秒），
+        # uuid 幂等键按占槽序号生成；发送失败回滚占槽可重试。
+        if action == "interim":
+            reply_text = payload.get("reply_text", "")
+            if not isinstance(reply_text, str) or not reply_text.strip():
+                return self._json(400, {"error": "reply_text must be non-empty string"})
+            if len(reply_text) > 1000:
+                return self._json(400, {"error": "interim reply_text too long"})
+            reply_text = reply_text.strip()
             conn = _connect()
             try:
                 row = conn.execute(
-                    "SELECT status FROM messages WHERE id=?", (parts[1],)
-                ).fetchone()
+                    "SELECT chat_id, status, message_id, open_id, "
+                    "claim_token, interim_count, interim_text "
+                    "FROM messages WHERE id=?", (row_id,)).fetchone()
                 if not row:
                     return self._json(404, {"error": "message not found"})
-                if row[0] == "processing":
-                    if payload.get("reason") == "fast_path_failed":
-                        conn.execute(
-                            "UPDATE messages SET status='new', claimed_at=NULL,"
-                            " fast_path_failed_at=? WHERE id=?",
-                            (int(time.time() * 1000), parts[1]),
-                        )
-                    else:
-                        conn.execute(
-                            "UPDATE messages SET status='new', claimed_at=NULL"
-                            " WHERE id=?",
-                            (parts[1],),
-                        )
-                    conn.commit()
-                return self._json(
-                    200, {"ok": True, "id": parts[1], "released": row[0] == "processing"}
-                )
+                (chat_id, status, message_id, row_open_id,
+                 stored_token, interim_count, interim_text) = row
+                if status != "processing" or not self._token_ok(given_token, stored_token):
+                    return self._json(409, {"error": "not claimed by this worker (stale or missing claim_token)"})
+                if (interim_count or 0) > 0 and interim_text == reply_text:
+                    return self._json(200, {"ok": True, "id": parts[1],
+                                            "sent_to_feishu": True,
+                                            "deduped": True,
+                                            "interim_count": interim_count})
+                try:
+                    ensure_outbound_target(chat_id)
+                except ValueError:
+                    if not sender_allowed(row_open_id):
+                        return self._json(403, {"error": "reply target not in allowlist"})
+                now_ms = int(time.time() * 1000)
+                cur = conn.execute(
+                    "UPDATE messages SET interim_count=interim_count+1, "
+                    "interim_last_at_ms=?, interim_text=? WHERE id=? "
+                    "AND status='processing' AND claim_token=? "
+                    "AND COALESCE(interim_count,0) < 3 "
+                    "AND COALESCE(interim_last_at_ms,0) <= ? "
+                    "AND COALESCE(interim_text,'') != ?",
+                    (now_ms, reply_text, row_id, stored_token,
+                     now_ms - 15000, reply_text))
+                conn.commit()
+                if cur.rowcount == 0:
+                    return self._json(409, {
+                        "ok": False, "error": "interim throttled or claim lost",
+                        "sent_to_feishu": False})
+                slot = (interim_count or 0) + 1
             finally:
                 conn.close()
-        # POST /queue/<id>/card-done（P3b/P5，D-F5-06）：
-        # 读行（content JSON 里取 open_message_id）→ PATCH 飞书更新卡片
-        # 为终态 → 成功才标 done；PATCH 失败 → send_failed + 502。
-        # 请求体可选 {"card": <卡片 JSON 对象>}；不带 card 时只标 done。
-        if len(parts) == 3 and parts[0] == "queue" and parts[2] == "card-done":
-            if not parts[1].isdigit():
-                return self._json(400, {"error": "invalid id"})
-            payload, err = self._read_json_body()
-            if err is not None:
-                return self._json(400, err)
+            # 回执一律普通文本气泡：剥 markdown 符号、不引用、
+            # 不建卡（card 参数兼容保留但忽略）。
+            chunks = build_reply_chunks(strip_markdown(reply_text), [])
+            sent, _n, error = send_reply_to_feishu(
+                chat_id, chunks, start=0,
+                uuid_scope=f"q{row_id}-interim{slot}",
+                reply_to="")
+            if not sent:
+                conn = _connect()
+                try:
+                    conn.execute(
+                        "UPDATE messages SET interim_count=interim_count-1, "
+                        "interim_last_at_ms=0, interim_text='' WHERE id=? "
+                        "AND status='processing' AND claim_token=? "
+                        "AND interim_count=? AND interim_text=?",
+                        (row_id, stored_token, slot, reply_text))
+                    conn.commit()
+                finally:
+                    conn.close()
+                return self._json(502, {"ok": False, "id": parts[1],
+                                        "sent_to_feishu": False,
+                                        "send_error": error})
+            return self._json(200, {"ok": True, "id": parts[1],
+                                    "sent_to_feishu": True,
+                                    "deduped": False,
+                                    "interim_count": slot,
+                                    "status": "processing"})
+
+        # POST /queue/<id>/card-done：同样带令牌 + CAS。
+        if action == "card-done":
             card = payload.get("card")
             if card is not None and not isinstance(card, dict):
                 return self._json(400, {"error": "card must be an object"})
             conn = _connect()
             try:
                 row = conn.execute(
-                    "SELECT content, status FROM messages WHERE id=?",
-                    (parts[1],),
-                ).fetchone()
+                    "SELECT content, status, claim_token FROM messages "
+                    "WHERE id=?", (row_id,)).fetchone()
                 if not row:
                     return self._json(404, {"error": "message not found"})
-                content, status = row
-                if status not in ("new", "processing", "send_failed"):
-                    return self._json(409, {"error": "already replied"})
+                content, status, stored_token = row
+                if status != "processing" or not self._token_ok(given_token, stored_token):
+                    return self._json(409, {"error": "not claimed by this worker (stale or missing claim_token)"})
                 try:
                     data = json.loads(content or "{}")
                     open_message_id = data.get("open_message_id", "")
@@ -774,10 +1354,16 @@ class Handler(BaseHTTPRequestHandler):
                 if not open_message_id:
                     return self._json(
                         400, {"error": "row content has no open_message_id"})
+                cur = conn.execute(
+                    "UPDATE messages SET status='sending', claimed_at=? "
+                    "WHERE id=? AND status='processing' AND claim_token=?",
+                    (int(time.time()), row_id, stored_token))
+                conn.commit()
+                if cur.rowcount == 0:
+                    return self._json(409, {"error": "claim lost before send"})
             finally:
                 conn.close()
             if card:
-                # 先 PATCH 卡片；PATCH 失败不标 done，行置 send_failed。
                 try:
                     token = get_tenant_access_token()
                     api_request(
@@ -785,15 +1371,15 @@ class Handler(BaseHTTPRequestHandler):
                         "update card",
                         body={"content": json.dumps(card, ensure_ascii=False)},
                     )
-                except Exception as e:  # noqa: BLE001（FeishuError 或网络错误）
-                    print(f"[api] card-done PATCH failed id={parts[1]}: {e}")
+                except Exception as e:  # noqa: BLE001
+                    print(f"[api] card-done PATCH failed id={row_id}: {e}")
                     conn = _connect()
                     try:
                         conn.execute(
-                            "UPDATE messages SET status='send_failed',"
-                            " send_error=? WHERE id=?",
-                            (str(e), parts[1]),
-                        )
+                            "UPDATE messages SET status='send_failed', "
+                            "claim_token='', send_error=? WHERE id=? "
+                            "AND status='sending' AND claim_token=?",
+                            (str(e), row_id, stored_token))
                         conn.commit()
                     finally:
                         conn.close()
@@ -803,16 +1389,15 @@ class Handler(BaseHTTPRequestHandler):
             conn = _connect()
             try:
                 cur = conn.execute(
-                    "UPDATE messages SET status='done', send_error='',"
-                    " replied_at=? WHERE id=? "
-                    "AND status IN ('new', 'processing', 'send_failed')",
-                    (int(time.time() * 1000), parts[1]),
-                )
+                    "UPDATE messages SET status='done', send_error='', "
+                    "claim_token='', replied_at=? WHERE id=? "
+                    "AND status='sending' AND claim_token=?",
+                    (int(time.time() * 1000), row_id, stored_token))
                 conn.commit()
                 if cur.rowcount == 0:
                     return self._json(
                         409, {"ok": False, "id": parts[1],
-                              "send_error": "already replied by another worker"})
+                              "send_error": "claim lost after send"})
                 return self._json(200, {"ok": True, "id": parts[1]})
             finally:
                 conn.close()
@@ -830,6 +1415,8 @@ if __name__ == "__main__":
               "(set it in .env, or QUEUE_API_ALLOW_NO_AUTH=1 for local "
               "loopback-only testing)", file=sys.stderr)
         sys.exit(1)
+    for _act in tighten_permissions(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))):
+        print(f"[perms] {_act}")
     print(f"[api] listening on http://{HOST}:{PORT}  db={DB_PATH}")
     # 先建一次连接跑 ensure_columns（含 ack_reaction_id 迁移），再起维护
     # 线程：否则维护线程首轮 sweep 可能抢在建列之前，误报一条
@@ -851,4 +1438,9 @@ if __name__ == "__main__":
         target=retry_loop,
         args=(_stop,),
         daemon=True, name="send-retry").start()
+    # 自动续租：长任务生成中租约不靠 worker 自觉 renew。
+    threading.Thread(
+        target=auto_renew_loop,
+        args=(_stop,),
+        daemon=True, name="auto-renew").start()
     ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()

@@ -25,6 +25,8 @@ import json
 import os
 import queue
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -42,6 +44,8 @@ from lark_oapi.event.callback.model.p2_card_action_trigger import (
     P2CardActionTriggerResponse,
 )
 
+from feishu_bridge.core.guard import (redact_body, require_allowlist_or_exit,
+                                    sender_allowed, tighten_permissions)
 from feishu_bridge.tools.prune_old_frames import prune_old_frames
 
 try:
@@ -62,6 +66,10 @@ class Config:
     allowed_open_ids: set = None
 
     def __post_init__(self):
+        # QUEUE_DB 相对路径按桥目录解析，不按 cwd（hook cwd 不在桥目录）
+        if not os.path.isabs(self.db_path):
+            bridge = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+            self.db_path = os.path.join(bridge, self.db_path)
         raw = os.environ.get("ALLOWED_OPEN_IDS", "").strip()
         self.allowed_open_ids = {x.strip() for x in raw.split(",") if x.strip()}
 
@@ -153,6 +161,26 @@ def init_db(path: str) -> sqlite3.Connection:
         ("wake_attempts", "ALTER TABLE messages ADD COLUMN wake_attempts INTEGER DEFAULT 0"),
         # 重试耗尽失败告知已发送标记，与 queue_api 同款。
         ("failure_notified", "ALTER TABLE messages ADD COLUMN failure_notified INTEGER DEFAULT 0"),
+        # Marley P0-3：claim 围栏令牌（queue_api 发放，reply/renew/release 校验）。
+        ("claim_token", "ALTER TABLE messages ADD COLUMN claim_token TEXT DEFAULT ''"),
+        # 处理中卡片（2026-12-13）：与 queue_api/core.progress_card 同款。
+        ("progress_card_message_id", "ALTER TABLE messages ADD COLUMN progress_card_message_id TEXT DEFAULT ''"),
+        ("progress_card_state", "ALTER TABLE messages ADD COLUMN progress_card_state TEXT DEFAULT ''"),
+        ("progress_updates", "ALTER TABLE messages ADD COLUMN progress_updates INTEGER DEFAULT 0"),
+        ("progress_last_at_ms", "ALTER TABLE messages ADD COLUMN progress_last_at_ms INTEGER DEFAULT 0"),
+        # CardKit 流式卡实体 id + sequence，与 queue_api/core.progress_card 同款。
+        ("progress_card_entity_id", "ALTER TABLE messages ADD COLUMN progress_card_entity_id TEXT DEFAULT ''"),
+        ("progress_card_seq", "ALTER TABLE messages ADD COLUMN progress_card_seq INTEGER DEFAULT 0"),
+        ("first_claimed_at", "ALTER TABLE messages ADD COLUMN first_claimed_at INTEGER DEFAULT 0"),
+        ("reply_started_at", "ALTER TABLE messages ADD COLUMN reply_started_at INTEGER DEFAULT 0"),
+        ("first_frame_at", "ALTER TABLE messages ADD COLUMN first_frame_at INTEGER DEFAULT 0"),
+        ("worker_first_action_at", "ALTER TABLE messages ADD COLUMN worker_first_action_at INTEGER DEFAULT 0"),
+        ("worker_tool_at", "ALTER TABLE messages ADD COLUMN worker_tool_at INTEGER DEFAULT 0"),
+        ("worker_gen_done_at", "ALTER TABLE messages ADD COLUMN worker_gen_done_at INTEGER DEFAULT 0"),
+        ("ack_reaction_at_ms", "ALTER TABLE messages ADD COLUMN ack_reaction_at_ms INTEGER DEFAULT 0"),
+        ("interim_count", "ALTER TABLE messages ADD COLUMN interim_count INTEGER DEFAULT 0"),
+        ("interim_last_at_ms", "ALTER TABLE messages ADD COLUMN interim_last_at_ms INTEGER DEFAULT 0"),
+        ("interim_text", "ALTER TABLE messages ADD COLUMN interim_text TEXT DEFAULT ''"),
     ):
         if col not in cols:
             try:
@@ -186,6 +214,18 @@ def init_db(path: str) -> sqlite3.Connection:
         CREATE TABLE IF NOT EXISTS chat_context_cutoff (
             chat_id TEXT PRIMARY KEY,
             cutoff_id INTEGER NOT NULL DEFAULT 0
+        )
+        """
+    )
+    # 引用还原本地缓存（2026-12-13）：桥自己发出的卡片/答案
+    # message_id -> 文本摘要，引用时先查本地再调 API（卡片实体
+    # content 只有 card_id，API 取不到正文时靠它兜底）。
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS sent_message_cache (
+            message_id TEXT PRIMARY KEY,
+            text TEXT NOT NULL DEFAULT '',
+            created_at_ms INTEGER NOT NULL DEFAULT 0
         )
         """
     )
@@ -454,8 +494,187 @@ def run_serial_per_chat(chat_id: str, fn) -> threading.Event:
 
 # --- 第 23 项：引用上下文 -------------------------------------------------
 # parent_id 存在时取被引用消息拼 [Replying to: "…"]；取不到只跳过，
-# 绝不报错阻塞。引用摘要上限 200 字符，换行压成空格。
-REPLY_QUOTE_MAX_LEN = 200
+# 绝不报错阻塞。引用摘要上限 300 字符，换行压成空格。
+# 2026-12-13 修卡片引用只显示 [interactive]：interactive 解析卡片
+# JSON 提取文本元素；CardKit 实体引用（content 只有 card_id）先查
+# 本地缓存（桥自己发的卡/答案），再试 cardkit:card:read 取实体，
+# 都取不到回落 [interactive]。
+REPLY_QUOTE_MAX_LEN = 300
+
+import re as _re
+
+_MD_STRIP_RES = (
+    (_re.compile(r"!\[([^\]]*)\]\([^)]*\)"), r"\1"),
+    (_re.compile(r"\[([^\]]+)\]\([^)]*\)"), r"\1"),
+    (_re.compile(r"(?m)^\s{0,3}#{1,6}\s+"), ""),
+    (_re.compile(r"(?m)^\s*>\s?"), ""),
+    (_re.compile(r"\*\*([^*]+)\*\*"), r"\1"),
+    (_re.compile(r"__([^_]+)__"), r"\1"),
+    (_re.compile(r"`([^`]+)`"), r"\1"),
+)
+
+
+def _strip_markdown(text: str) -> str:
+    for rx, rep in _MD_STRIP_RES:
+        text = rx.sub(rep, text or "")
+    return text
+
+
+def _card_text_parts(node, parts: list, depth: int = 0) -> None:
+    """递归收集卡片 JSON 里的文本元素（2.0 与旧版同路）。
+
+    认 markdown/content、div/plain_text 的 text.content、header
+    title、按钮 text、表格单元格等常见形状；容器（column_set/
+    form/collapsible_panel/interactive_container/columns/elements）
+    靠通用递归穿透，不逐个枚举。"""
+    if depth > 12 or node is None:
+        return
+    if isinstance(node, list):
+        for item in node:
+            _card_text_parts(item, parts, depth + 1)
+        return
+    if not isinstance(node, dict):
+        return
+    tag = node.get("tag") or ""
+    if tag == "markdown" and isinstance(node.get("content"), str):
+        parts.append(node["content"])
+    text = node.get("text")
+    if isinstance(text, dict) and isinstance(text.get("content"), str):
+        parts.append(text["content"])
+    elif isinstance(text, str) and tag in ("plain_text", "div", "button"):
+        parts.append(text)
+    title = node.get("title")
+    if isinstance(title, dict) and isinstance(title.get("content"), str):
+        parts.append(title["content"])
+    elif isinstance(title, str) and tag == "header":
+        parts.append(title)
+    # 表格行/单元格等其余结构通用递归（跳过已取的 text/title 防重复）
+    for key, value in node.items():
+        if key in ("text", "title", "content") and tag in (
+                "markdown", "plain_text", "div", "button", "header"):
+            continue
+        if isinstance(value, (dict, list)):
+            _card_text_parts(value, parts, depth + 1)
+
+
+def extract_card_text(data) -> str:
+    """卡片 JSON（dict 或 JSON 字符串）-> 纯文本摘要，取不到回 ""。"""
+    if isinstance(data, str):
+        try:
+            data = json.loads(data)
+        except (ValueError, TypeError):
+            return ""
+    if not isinstance(data, dict):
+        return ""
+    parts: list = []
+    _card_text_parts(data, parts)
+    seen, out = set(), []
+    for part in parts:
+        cleaned = " ".join(_strip_markdown(part).split())
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            out.append(cleaned)
+    return " ".join(out)
+
+
+def _card_id_from_content(data) -> str:
+    """interactive content 是 CardKit 实体引用时取 card_id。"""
+    if isinstance(data, str):
+        try:
+            data = json.loads(data)
+        except (ValueError, TypeError):
+            return ""
+    if not isinstance(data, dict):
+        return ""
+    inner = data.get("data") if isinstance(data.get("data"), dict) else {}
+    return (inner.get("card_id") or data.get("card_id") or "").strip()
+
+
+def _fetch_card_entity_text(card_id: str) -> str:
+    """cardkit:card:read 取卡片实体内容解析文本；失败回 ""。
+
+    GET /cardkit/v1/cards/{card_id} 返回形状未在官方文档确证，
+    对 data.card / data.data（JSON 字符串）/ data 本身都做兼容
+    解析；接口不支持或无权限时异常被吞、回落本地缓存/[interactive]。"""
+    try:
+        from feishu_bridge.core.feishu_api import (api_request,
+                                                   get_tenant_access_token)
+        token = get_tenant_access_token()
+        data = api_request("GET", f"/cardkit/v1/cards/{card_id}", token,
+                           "get card entity") or {}
+    except Exception as exc:  # noqa: BLE001 - 取不到只回落
+        print(f"[reply] card entity fetch skipped: {type(exc).__name__}")
+        return ""
+    for cand in (data.get("card"), data.get("data"), data):
+        text = extract_card_text(cand)
+        if text:
+            return text
+    return ""
+
+
+def _lookup_sent_cache(parent_id: str, db_path: str = "") -> str:
+    """本地缓存查被引用消息文本：sent_message_cache 优先，其次
+    队列行 progress_card_message_id -> reply_text（流式答案卡）、
+    message_id -> content（入站原文）。查不到/库不可用回 ""。"""
+    try:
+        conn = sqlite3.connect(db_path or CONFIG.db_path, timeout=5)
+        try:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS sent_message_cache ("
+                "message_id TEXT PRIMARY KEY, text TEXT NOT NULL DEFAULT '',"
+                " created_at_ms INTEGER NOT NULL DEFAULT 0)")
+            row = conn.execute(
+                "SELECT text FROM sent_message_cache WHERE message_id=?",
+                (parent_id,)).fetchone()
+            if row and (row[0] or "").strip():
+                return " ".join(_strip_markdown(row[0]).split())
+            cols = [r[1] for r in conn.execute("PRAGMA table_info(messages)")]
+            if "progress_card_message_id" in cols:
+                row = conn.execute(
+                    "SELECT reply_text FROM messages "
+                    "WHERE progress_card_message_id=? "
+                    "AND reply_text IS NOT NULL AND reply_text<>'' "
+                    "ORDER BY id DESC LIMIT 1", (parent_id,)).fetchone()
+                if row and (row[0] or "").strip():
+                    return " ".join(_strip_markdown(row[0]).split())
+            row = conn.execute(
+                "SELECT content FROM messages WHERE message_id=?",
+                (parent_id,)).fetchone()
+            if row and (row[0] or "").strip():
+                return " ".join(row[0].split())
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001 - 缓存查不到只回落 API
+        return ""
+    return ""
+
+
+def cache_sent_message(message_id: str, text: str,
+                       db_path: str = "") -> None:
+    """桥自己发出的卡片/答案落本地缓存（引用还原兜底）。
+    保留最近 10000 条；失败静默，不阻塞发送。"""
+    if not message_id or not (text or "").strip():
+        return
+    try:
+        conn = sqlite3.connect(db_path or CONFIG.db_path, timeout=5)
+        try:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS sent_message_cache ("
+                "message_id TEXT PRIMARY KEY, text TEXT NOT NULL DEFAULT '',"
+                " created_at_ms INTEGER NOT NULL DEFAULT 0)")
+            conn.execute(
+                "INSERT OR REPLACE INTO sent_message_cache "
+                "(message_id, text, created_at_ms) VALUES (?, ?, ?)",
+                (message_id, text[:2000], int(time.time() * 1000)))
+            conn.execute(
+                "DELETE FROM sent_message_cache WHERE message_id NOT IN "
+                "(SELECT message_id FROM sent_message_cache "
+                "ORDER BY created_at_ms DESC LIMIT 10000)")
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001 - 缓存失败不阻塞
+        pass
 
 
 def attach_reply_context(text: str, quoted: str) -> str:
@@ -490,16 +709,37 @@ def _fetch_parent_via_sdk(parent_id: str) -> tuple[str, str]:
     return parent.msg_type or "", (body.content if body else "") or ""
 
 
-def fetch_parent_text(parent_id: str, fetch_fn=None) -> str:
+def fetch_parent_text(parent_id: str, fetch_fn=None, cache_fn=None,
+                      card_fn=None) -> str:
     """取被引用消息的文本摘要；取不到返回 ""，永不抛错阻塞主流程。
 
-    fetch_fn(parent_id) -> (msg_type, raw_content)，可注入测试替身；
-    省略时走 _fetch_parent_via_sdk。
-    """
+    顺序：本地缓存（桥自己发的卡/答案）-> API 取父消息 ->
+    interactive 解析卡片 JSON -> CardKit 实体引用试 cardkit 读
+    -> 回落 [interactive]。fetch_fn/cache_fn/card_fn 可注入测试
+    替身；注入 fetch_fn 时默认不查本地缓存（保持测试隔离），
+    显式传 cache_fn 则先查它。"""
     if not parent_id:
         return ""
     try:
+        if cache_fn is not None:
+            cached = cache_fn(parent_id)
+        elif fetch_fn is None:
+            cached = _lookup_sent_cache(parent_id)
+        else:
+            cached = ""
+        if cached and cached.strip():
+            return " ".join(cached.split())
         msg_type, raw = (fetch_fn or _fetch_parent_via_sdk)(parent_id)
+        if msg_type == "interactive":
+            text = extract_card_text(raw)
+            if text:
+                return text
+            card_id = _card_id_from_content(raw)
+            if card_id:
+                text = (card_fn or _fetch_card_entity_text)(card_id)
+                if text and text.strip():
+                    return " ".join(text.split())
+            return "[interactive]"
         text, _file_key, _file_name = parse_content(msg_type, raw)
         return " ".join(text.split())
     except Exception as exc:  # noqa: BLE001 - 引用取不到只跳过
@@ -789,9 +1029,20 @@ def _add_ack_reaction_bg(message_id: str, chat_id: str,
             reaction_id = add_typing_reaction(token, message_id)
             conn = sqlite3.connect(CONFIG.db_path, timeout=10)
             try:
-                conn.execute(
-                    "UPDATE messages SET ack_reaction_id=? WHERE message_id=?",
-                    (reaction_id, message_id))
+                # 分层目标①埋点：Typing 上屏时刻（探针算入队->确认）。
+                cols = {r[1] for r in conn.execute(
+                    "PRAGMA table_info(messages)")}
+                if "ack_reaction_at_ms" in cols:
+                    conn.execute(
+                        "UPDATE messages SET ack_reaction_id=?, "
+                        "ack_reaction_at_ms=? WHERE message_id=?",
+                        (reaction_id, int(time.time() * 1000),
+                         message_id))
+                else:
+                    conn.execute(
+                        "UPDATE messages SET ack_reaction_id=? "
+                        "WHERE message_id=?",
+                        (reaction_id, message_id))
                 conn.commit()
             finally:
                 conn.close()
@@ -800,6 +1051,53 @@ def _add_ack_reaction_bg(message_id: str, chat_id: str,
 
     threading.Thread(target=_run, daemon=True, name="ack-reaction").start()
 
+
+
+def _maybe_fast_path_bg(row_id, content):
+    """分层目标②③：入队即触发快路径，不等 hook 5 秒轮询。
+
+    hook poll 下限 5 秒是快路径端到端 <1s 的硬下限；gateway
+    入队成功后在独立线程 spawn fast_path handle（确定性命令/
+    控制命令/interim 命中才 spawn），与 hook 侧 handle 靠
+    claim 围栏去重（先 claim 者处理，后者 409 静默）。未命中
+    或失败行保持 new，hook 照常唤醒 worker，不丢消息。
+    FEISHU_GATEWAY_FASTPATH=0 可关（回落纯 hook 路径）。"""
+    if os.environ.get("FEISHU_GATEWAY_FASTPATH", "1") == "0":
+        return False
+    try:
+        from feishu_bridge.tools.fast_path import (
+            match_command, match_interim)
+        from feishu_bridge.tools.intent_classifier import (
+            normalize_text)
+        text = normalize_text(content or "")
+        if not (match_command(content or "")
+                or match_interim(content or "")
+                or text in ("/stop", "/new", "停止", "新话题")):
+            return False
+    except Exception:  # noqa: BLE001（匹配失败回落 hook）
+        return False
+
+    def _run():
+        try:
+            bridge = os.path.dirname(os.path.dirname(
+                os.path.dirname(os.path.abspath(__file__))))
+            env = dict(os.environ, PYTHONPATH=bridge,
+                       FEISHU_FAST_CACHE="1",
+                       QUEUE_DB=CONFIG.db_path)
+            subprocess.run(
+                [sys.executable, "-m",
+                 "feishu_bridge.tools.fast_path", "handle",
+                 str(row_id)],
+                env=env, timeout=25,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[fast-path-bg] row={row_id} failed: "
+                  f"{type(exc).__name__}")
+
+    threading.Thread(target=_run, daemon=True,
+                     name="fast-path-bg").start()
+    return True
 
 def enqueue(message_id, chat_id, open_id, message_type, content, file_key="", file_name="",
             create_time_ms=0, source="wss", chat_type=""):
@@ -832,6 +1130,23 @@ def enqueue(message_id, chat_id, open_id, message_type, content, file_key="", fi
                 # 断线期间的消息恢复后无状态信号。
                 if inserted and source in ("wss", "backfill") and message_type != "card_action":
                     _add_ack_reaction_bg(message_id, chat_id, chat_type)
+                if inserted and source == "wss" and message_type == "text":
+                    _maybe_fast_path_bg(cur.lastrowid, content)
+                if inserted:
+                    try:
+                        from feishu_bridge.core.shared_context import (
+                            maybe_refresh_async)
+                        maybe_refresh_async()
+                    except Exception:
+                        pass
+                    # 本地镜像自动刷新：节流+后台线程，不阻塞入队；
+                    # FEISHU_MIRROR_AUTO=0 可关（见 core/mirror.py）。
+                    try:
+                        from feishu_bridge.core import mirror
+                        mirror.maybe_refresh_async(
+                            db_path=CONFIG.db_path)
+                    except Exception:
+                        pass
                 return inserted
         except sqlite3.OperationalError as exc:
             try:
@@ -1189,7 +1504,7 @@ class ForwardedCoalescer:
             inserted = self._enqueue(synthetic_id, chat_id, open_id, "text",
                                      content, file_key, file_name)
             print(f"[recv] forwarded-flush {'new' if inserted else 'dup'} "
-                  f"{synthetic_id} {content[:80]}")
+                  f"{synthetic_id} {redact_body(content)}")
 
         # 经同一 chat 的串行队列入队，保序；定时器线程不直接写库。
         self._submit_serial(chat_id, _do_flush)
@@ -1312,7 +1627,7 @@ def filter_backfill_items(items, watermark_ms: int, watermark_id: str,
         if (sender.get("sender_type") or "") != "user":
             continue
         open_id = _sender_open_id(sender)
-        if allowed_open_ids and open_id not in allowed_open_ids:
+        if not sender_allowed(open_id, allowed_open_ids):
             continue
         if (item.get("deleted") or False) is True:
             continue
@@ -1443,6 +1758,13 @@ def run_backfill_session(conn, chat_id: str, list_fn, now_ms: int,
         if _has_same_text_recently(conn, text, chat_id):
             summary["skipped_dup_text"] += 1
             continue
+        if msg_type == "audio" and fk:
+            try:
+                from feishu_bridge.core.voice_transcribe import (
+                    enrich_audio_text)
+                text = enrich_audio_text(mid, fk, text)
+            except Exception:
+                pass
         sender = item.get("sender") or {}
         open_id = _sender_open_id(sender)
         inserted = enqueue(mid, chat_id, open_id, msg_type, text, fk, fn,
@@ -1670,7 +1992,7 @@ def _process_message(data: P2ImMessageReceiveV1, fetch_parent=None,
     msg = data.event.message
     sender = data.event.sender
     open_id = sender.sender_id.open_id if sender and sender.sender_id else ""
-    if CONFIG.allowed_open_ids and open_id not in CONFIG.allowed_open_ids:
+    if not sender_allowed(open_id, CONFIG.allowed_open_ids):
         # 非白名单不再全程静默。私聊、或群里 @ 了
         # 机器人时回一句固定说明（同一人每天只回一次，见
         # _maybe_notify_nonwhitelist）；群里没 @ 的照旧静默丢弃，
@@ -1711,6 +2033,18 @@ def _process_message(data: P2ImMessageReceiveV1, fetch_parent=None,
         print(f"[recv] forwarded {msg.message_id} queued for coalesce window")
         return
     text, file_key, file_name = parse_content(msg.message_type, msg.content)
+    if msg.message_type == "audio" and file_key:
+        # 入站语音本地转写（串行/超时回落 [语音]）；先加 Typing
+        # 表情再转写，等待期有反馈。转写在 chat 串行队列内，
+        # 同会话后续消息排队（语音条场景可接受，超时 90s 封顶）。
+        _add_ack_reaction_bg(msg.message_id, msg.chat_id,
+                             getattr(msg, "chat_type", None) or "")
+        try:
+            from feishu_bridge.core.voice_transcribe import (
+                enrich_audio_text)
+            text = enrich_audio_text(msg.message_id, file_key, text)
+        except Exception:
+            pass
     # 跟随消息：parent_id 指向挂起中的转发消息 → 合并后由本条入队，
     # 挂起的 flush 取消；合并后不再拼 [Replying to] 前缀，转发全文已在内。
     # 其余引用回复仍走既有的 parent_id 前缀，不进时间窗；同时记一条
@@ -1740,7 +2074,7 @@ def _process_message(data: P2ImMessageReceiveV1, fetch_parent=None,
         create_time_ms=create_ms,
         chat_type=getattr(msg, "chat_type", None) or "",
     )
-    print(f"[recv] {'new' if inserted else 'dup'} {msg.message_id} {msg.message_type} {text[:80]}")
+    print(f"[recv] {'new' if inserted else 'dup'} {msg.message_id} {msg.message_type} {redact_body(text)}")
 
 
 def on_message(data: P2ImMessageReceiveV1) -> None:
@@ -1780,7 +2114,7 @@ def _process_card_action(data: P2CardActionTrigger) -> P2CardActionTriggerRespon
         operator = event.operator.open_id or ""
     # 白名单（R-F5-08）：卡片是应用发的，群里任何人都能看到按钮，
     # 必须在网关层拦，不能只靠 worker。
-    if CONFIG.allowed_open_ids and operator not in CONFIG.allowed_open_ids:
+    if not sender_allowed(operator, CONFIG.allowed_open_ids):
         print(f"[card-action] operator not allowed: {operator}")
         return _toast_response("你没有权限操作这张卡片")
     value = {}
@@ -1835,6 +2169,8 @@ def _process_card_action(data: P2CardActionTrigger) -> P2CardActionTriggerRespon
         "callback_token": event.token if event else "",
         "event_id": event_id,
         "value": value,
+        "form_value": (getattr(event.action, "form_value", None)
+                       if event and event.action else None) or {},
     }, ensure_ascii=False)
     inserted = enqueue(
         message_id=event_id or f"card-{action_key}-{now_ms}",
@@ -1876,6 +2212,11 @@ def _acquire_single_instance_lock(lock_path: str):
 
 
 def main() -> None:
+    # Marley P0-1：白名单为空拒绝启动（fail-closed），除非 ALLOW_ALL=1。
+    require_allowlist_or_exit()
+    # Marley P1-14：状态面权限收紧（目录 0700、.env/messages.db 0600）。
+    for _act in tighten_permissions(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))):
+        print(f"[perms] {_act}")
     # B2(c)：单实例锁（start.sh 手动启动与 systemd 并存时防双进程；
     # 锁随进程退出由内核释放）。抢不到直接退出，不启动回补/wss。
     _lock = _acquire_single_instance_lock(
@@ -1924,6 +2265,12 @@ def main() -> None:
         lark.EventDispatcherHandler.builder("", "")
         .register_p2_im_message_receive_v1(on_message)
         .register_p2_card_action_trigger(on_card_action)
+        # Typing/语义 reaction 的 created/deleted 事件只确认
+        # 收到不处理（不注册 SDK 每轮报 processor not found）。
+        .register_p2_im_message_reaction_created_v1(
+            lambda data: None)
+        .register_p2_im_message_reaction_deleted_v1(
+            lambda data: None)
         .build()
     )
     ws_client = lark.ws.Client(CONFIG.app_id, CONFIG.app_secret, event_handler=handler)
@@ -1931,7 +2278,23 @@ def main() -> None:
     ws_client.on_reconnecting = lambda: WSS_STATUS.mark_disconnected()
     ws_client.on_reconnected = lambda: WSS_STATUS.mark_connected(
         getattr(ws_client, "_conn_id", "") or "")
+    try:
+        from feishu_bridge.core.shared_context import ensure_fresh
+        ensure_fresh()
+    except Exception:
+        pass
     stop_event = threading.Event()
+
+    def _snapshot_loop():
+        while not stop_event.wait(3600):
+            try:
+                from feishu_bridge.core.shared_context import (
+                    ensure_fresh as _ef)
+                _ef()
+            except Exception:
+                pass
+    threading.Thread(target=_snapshot_loop, daemon=True,
+                     name="shared-context-refresh").start()
     threading.Thread(target=_wss_monitor_loop,
                      args=(ws_client, WSS_STATUS, stop_event),
                      daemon=True, name="wss-monitor").start()

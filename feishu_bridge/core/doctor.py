@@ -116,8 +116,14 @@ def check_env(env_path):
         else:
             results.append((OK, f"env:{var}", "已设置"))
     if not values.get("ALLOWED_OPEN_IDS"):
-        results.append((WARN, "env:ALLOWED_OPEN_IDS",
-                        "为空：未限定可发消息的用户（建议只填用户本人）"))
+        # Marley P0-1：白名单为空 = gateway 拒绝启动，doctor 报 FAIL；
+        # 显式 ALLOW_ALL=1 时降为 WARN（全放行是已知风险配置）。
+        if (values.get("ALLOW_ALL") or "").strip() == "1":
+            results.append((WARN, "env:ALLOWED_OPEN_IDS",
+                            "为空且 ALLOW_ALL=1：任何人都能驱动机器人（高风险）"))
+        else:
+            results.append((FAIL, "env:ALLOWED_OPEN_IDS",
+                            "为空：gateway 将拒绝启动（fail-closed），请填机主 open_id"))
     else:
         results.append((OK, "env:ALLOWED_OPEN_IDS", "已设置"))
     return results

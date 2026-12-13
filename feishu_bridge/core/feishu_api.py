@@ -30,6 +30,7 @@ import random
 import re
 import subprocess
 import sys
+import threading
 import time
 
 import requests
@@ -192,32 +193,63 @@ def _backoff_sleep(attempt: int, backoff_ms, base_ms: int, cap_ms: int,
     sleep(delay)
 
 
-def get_tenant_access_token() -> str:
-    """取 tenant_access_token；失败抛 FeishuError（由调用方 fail），绝不打印凭证。"""
-    try:
-        resp = requests.post(
-            f"{BASE}/auth/v3/tenant_access_token/internal",
-            json={"app_id": os.environ["FEISHU_APP_ID"],
-                  "app_secret": os.environ["FEISHU_APP_SECRET"]},
-            timeout=30,
-        )
-        data = resp.json()
-    except requests.RequestException as e:
-        raise FeishuError(msg=f"request error: {e}")
-    except ValueError:
-        raise FeishuError(msg="request error: non-JSON response from token endpoint")
-    code, msg, log_id, violations = extract_error_info(data)
-    if code != 0:
-        raise FeishuError(msg=msg, code=code, log_id=log_id,
-                          permission_violations=violations, raw=data)
-    return data["tenant_access_token"]
+_TOKEN_CACHE = {"token": "", "expires_at": 0.0}
+_TOKEN_LOCK = threading.Lock()
 
+
+def clear_token_cache(token=None):
+    """失效清缓存（token 不匹配时不动，防清掉别人刚刷新的）。"""
+    with _TOKEN_LOCK:
+        if token is None or _TOKEN_CACHE["token"] == token:
+            _TOKEN_CACHE["token"] = ""
+            _TOKEN_CACHE["expires_at"] = 0.0
+
+
+def get_tenant_access_token() -> str:
+    """取 tenant_access_token（进程内缓存约 1 小时，提前
+    5 分钟过期重取；线程安全双检锁）。失败抛 FeishuError，
+    绝不打印凭证。此前每次调用都打 token 接口（流式每帧
+    一次），缓存后普通轮省多次往返。"""
+    now = time.time()
+    if _TOKEN_CACHE["token"] and now < _TOKEN_CACHE["expires_at"]:
+        return _TOKEN_CACHE["token"]
+    with _TOKEN_LOCK:
+        now = time.time()
+        if _TOKEN_CACHE["token"] and now < _TOKEN_CACHE["expires_at"]:
+            return _TOKEN_CACHE["token"]
+        try:
+            resp = requests.post(
+                f"{BASE}/auth/v3/tenant_access_token/internal",
+                json={"app_id": os.environ["FEISHU_APP_ID"],
+                      "app_secret": os.environ["FEISHU_APP_SECRET"]},
+                timeout=30,
+            )
+            data = resp.json()
+        except requests.RequestException as e:
+            raise FeishuError(msg=f"request error: {e}")
+        except ValueError:
+            raise FeishuError(
+                msg="request error: non-JSON response from token endpoint")
+        code, msg, log_id, violations = extract_error_info(data)
+        if code != 0:
+            raise FeishuError(msg=msg, code=code, log_id=log_id,
+                              permission_violations=violations, raw=data)
+        token = data["tenant_access_token"]
+        expire = data.get("expire") or 7200
+        try:
+            expire = int(expire)
+        except (TypeError, ValueError):
+            expire = 7200
+        _TOKEN_CACHE["token"] = token
+        _TOKEN_CACHE["expires_at"] = time.time() + max(
+            60, min(expire, 7200) - 300)
+        return token
 
 def api_request(method: str, path: str, token: str, action: str,
                 scope_hint: str = "", params=None, body=None,
                 retry_codes=None, max_retries: int = DEFAULT_MAX_RETRIES,
                 backoff_ms=None, timeout: int = 30,
-                sleep=time.sleep) -> dict:
+                sleep=time.sleep, files=None) -> dict:
     """发一次飞书 REST 请求，返回 ``data`` 字段（无 data 时为 ``{}``）。
 
     只对 ``retry_codes``（默认 :data:`RETRYABLE_CODES`）里的码重试；
@@ -226,15 +258,16 @@ def api_request(method: str, path: str, token: str, action: str,
     """
     retry_codes = RETRYABLE_CODES if retry_codes is None else set(retry_codes)
     url = f"{BASE}{path}"
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Content-Type": "application/json; charset=utf-8",
-    }
+    headers = {"Authorization": f"Bearer {token}"}
+    if not files:
+        headers["Content-Type"] = "application/json; charset=utf-8"
     last_error = None
     for attempt in range(max_retries + 1):
         try:
-            resp = requests.request(method, url, headers=headers,
-                                    params=params, json=body, timeout=timeout)
+            resp = requests.request(
+                method, url, headers=headers, params=params,
+                json=None if files else body, files=files,
+                timeout=timeout)
             data = resp.json()
         except requests.RequestException as e:
             raise FeishuError(msg=f"{action} request error: {e}")
@@ -245,6 +278,8 @@ def api_request(method: str, path: str, token: str, action: str,
         code, msg, log_id, violations = extract_error_info(data)
         if code == 0:
             return data.get("data") or {}
+        if code in (99991663, 99991664, 99991665, 99991668):
+            clear_token_cache(token)  # token 失效，下次重取
         last_error = FeishuError(msg=msg, code=code, log_id=log_id,
                                  permission_violations=violations, raw=data)
         if code in retry_codes and attempt < max_retries:
@@ -273,6 +308,104 @@ def send_text_message(token: str, receive_id: str, text: str,
         body=body,
     )
     return data["message_id"]
+
+
+def build_post_content(text: str, title: str = "") -> str:
+    """构造 post 富文本 content（JSON 字符串）。
+
+    官方格式：{"zh_cn": {"title": ..., "content": [[{"tag": "md",
+    "text": markdown}]]}}。md 标签由客户端按 CommonMark+GFM
+    渲染（标题/列表/引用/代码/链接），接收侧 content_v2 保留
+    原文。title 留空不占一行标题。
+    """
+    return json.dumps(
+        {"zh_cn": {"title": title or "",
+                   "content": [[{"tag": "md", "text": text or ""}]]}},
+        ensure_ascii=False)
+
+
+def send_post_message(token: str, receive_id: str, text: str,
+                      receive_id_type: str = "chat_id",
+                      uuid: str | None = None,
+                      title: str = "") -> str:
+    """发一条 post 富文本气泡，返回 message_id。
+
+    与 send_text_message 同口径幂等 uuid；失败抛 FeishuError，
+    调用方回落卡片/文本不丢答案。
+    """
+    body = {"receive_id": receive_id, "msg_type": "post",
+            "content": build_post_content(text, title)}
+    if uuid:
+        body["uuid"] = uuid
+    data = api_request(
+        "POST", f"/im/v1/messages?receive_id_type={receive_id_type}",
+        token, "send post message",
+        body=body,
+    )
+    return data["message_id"]
+
+
+def reply_message(token: str, parent_message_id: str, msg_type: str,
+                  content: str, uuid: str | None = None) -> str:
+    """引用回复原消息（reply_in_thread=false，不进话题）。
+
+    POST /im/v1/messages/{message_id}/reply，权限
+    im:message:send_as_bot。content 为已 JSON 化的字符串。
+    失败抛 FeishuError，调用方回落普通发送不丢答案。"""
+    body = {"msg_type": msg_type, "content": content,
+            "reply_in_thread": False}
+    if uuid:
+        body["uuid"] = uuid
+    data = api_request(
+        "POST", f"/im/v1/messages/{parent_message_id}/reply",
+        token, "reply message", body=body)
+    return data["message_id"]
+
+
+# 语义 reaction 允许的 emoji_type 子集（2026-12-13 核对飞书
+# 官方「表情文案说明」emojis-introduce 全表后精选；大小写
+# 与官方枚举逐字一致，如 Coffee/BubbleTea/CheckMark 是
+# 混合大小写）。Typing 不在内：它归 ack 指示专用、回复后
+# 会被删，语义表情与它共存互不干扰。
+SEMANTIC_EMOJI_TYPES = frozenset({
+    "OK", "THUMBSUP", "THANKS", "MUSCLE", "FINGERHEART",
+    "APPLAUSE", "FISTBUMP", "DONE", "SMILE", "BLUSH", "LAUGH",
+    "LOL", "LOVE", "WINK", "PROUD", "JOYFUL", "WOW", "YEAH",
+    "COMFORT", "CLAP", "PRAISE", "STRIVE", "WAVE", "HUG",
+    "HEART", "PARTY", "ROSE", "CAKE", "GIFT", "Coffee",
+    "BubbleTea", "Music", "Trophy", "Fire", "CheckMark",
+    "Hundred", "AWESOMEN", "YouAreTheBest", "HIGHFIVE",
+    "EatingFood", "Sigh", "CRY", "SOB", "FROWN", "SHY",
+    "SLEEP", "YAWN", "SICK", "THINKING", "SHOCKED", "Get",
+    "LGTM", "OnIt", "SALUTE", "JIAYI",
+})
+
+
+def add_reaction(token: str, message_id: str, emoji_type: str) -> str:
+    """给指定消息加语义表情回复，返回 reaction_id。
+
+    POST /im/v1/messages/{message_id}/reactions，权限
+    ``im:message.reactions:write_only``（已开通）。emoji_type
+    只接受 SEMANTIC_EMOJI_TYPES 白名单（官方枚举子集），
+    非法值本地抛 ValueError 不外呼；接口失败抛 FeishuError。
+    """
+    if emoji_type not in SEMANTIC_EMOJI_TYPES:
+        raise ValueError(f"emoji_type not allowed: {emoji_type!r}")
+    data = api_request(
+        "POST", f"/im/v1/messages/{message_id}/reactions", token,
+        "add reaction",
+        body={"reaction_type": {"emoji_type": emoji_type}},
+    )
+    return data["reaction_id"]
+
+
+def remove_reaction(token: str, message_id: str,
+                    reaction_id: str) -> None:
+    """删掉指定表情回复（通用版）；失败抛 FeishuError。"""
+    api_request(
+        "DELETE",
+        f"/im/v1/messages/{message_id}/reactions/{reaction_id}",
+        token, "remove reaction")
 
 
 def add_typing_reaction(token: str, message_id: str) -> str:
