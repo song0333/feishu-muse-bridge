@@ -64,3 +64,8 @@ fast_path_cache.json
 *.lock
 hook_last_run
 /0
+
+# 运行状态
+prewarm_state.json
+reaction_rotation.json
+shared-context.md

@@ -123,6 +123,18 @@ def cmd_tool(row_id, token, name, detail="tool",
     return 0 if status == 200 else 1
 
 
+def cmd_approval(row_id, token, state, subject="", impact="",
+                 result="", env=None, opener=None):
+    """审批等待/结果飞书通知（只通知，批准在 Muse App）。"""
+    status, body = api(
+        "POST", f"/queue/{row_id}/approval",
+        {"state": state, "subject": subject, "impact": impact,
+         "result": result, "claim_token": token},
+        env=env, opener=opener)
+    print(json.dumps(body, ensure_ascii=False))
+    return 0 if status == 200 else 1
+
+
 def cmd_renew(row_id, token, env=None, opener=None,
               touch=_touch_heartbeat):
     status, body = api("POST", f"/queue/{row_id}/renew",
@@ -163,6 +175,13 @@ def main(argv=None):
     p.add_argument("token")
     p.add_argument("name", choices=("tool_start", "tool_end"))
     p.add_argument("--detail", default="tool")
+    p = sub.add_parser("approval")
+    p.add_argument("row_id", type=int)
+    p.add_argument("token")
+    p.add_argument("state", choices=("wait", "resolved"))
+    p.add_argument("--subject", default="")
+    p.add_argument("--impact", default="")
+    p.add_argument("--result", default="")
     p = sub.add_parser("renew")
     p.add_argument("row_id", type=int)
     p.add_argument("token")
@@ -175,6 +194,9 @@ def main(argv=None):
     if args.cmd == "tool":
         return cmd_tool(args.row_id, args.token, args.name,
                         args.detail)
+    if args.cmd == "approval":
+        return cmd_approval(args.row_id, args.token, args.state,
+                            args.subject, args.impact, args.result)
     if args.cmd == "renew":
         return cmd_renew(args.row_id, args.token)
     text = sys.stdin.read() if args.stdin else args.text
@@ -183,7 +205,7 @@ def main(argv=None):
     rc = cmd_reply(args.row_id, args.token, text,
                    silent=args.silent,
                    merge_round=args.merge_round,
-                   handled_by=args.by)
+                   handled_by=(f"guard:slot{args.slot}" if args.by == "guard" else args.by))
     if rc == 0 and args.guard:
         # 直达守窗：exec 替换进程，省 worker 一次工具往返；
         # --claim 命中即认领，下一轮只剩生成+reply 一条命令。

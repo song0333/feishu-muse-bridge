@@ -6,6 +6,13 @@
     PYTHONPATH=~/workspace/feishu-muse-bridge \\
       .venv/bin/python -m feishu_bridge.tools.react <row_id> <EMOJI>
     ... react <message_id> <EMOJI>
+    ... react <row_id> scene:<场景>   # 推荐：按场景轮换选表情
+    ... react <row_id> <中文场景>     # 如 开心/笑/赞/庆祝/安慰
+
+场景映射见 core/reaction_scenes.py（happy/laugh/praise/love/
+surprise/thinking/celebrate/comfort/food/weather/animal/work/
+thanks/encourage/greeting/tired/luck/sport/entertainment/
+agree/cute/oops），工具轮换并避开最近用过的，不重样。
 
 目标只认队列里机主的入站行（row_id 或其 message_id）：行必须
 存在、发送者是机主（guard.is_owner），防对任意消息乱点。
@@ -62,18 +69,35 @@ def resolve_target(target, db_path=None):
     return row[0], row[1]
 
 
+def resolve_emoji(emoji_type, state_path=None):
+    """scene:<场景>/中文场景 -> 轮换选出的 emoji_type；
+    直接给 emoji_type 原样返回（白名单校验在 react 里）。"""
+    from feishu_bridge.core.reaction_scenes import (
+        SCENE_ALIASES, normalize_scene, pick_emoji)
+    raw = str(emoji_type or "").strip()
+    if raw.startswith("scene:"):
+        return pick_emoji(normalize_scene(raw[6:]),
+                          state_path=state_path)
+    if raw in SCENE_ALIASES:
+        return pick_emoji(raw, state_path=state_path)
+    return raw
+
+
 def react(target, emoji_type, db_path=None, add_fn=None,
-          token_fn=None):
-    """校验并加表情，返回 reaction_id。"""
+          token_fn=None, state_path=None):
+    """校验并加表情，返回 (reaction_id, 实际 emoji_type)。"""
     from feishu_bridge.core.feishu_api import (
         SEMANTIC_EMOJI_TYPES, add_reaction, get_tenant_access_token)
+    emoji_type = resolve_emoji(emoji_type, state_path=state_path)
     if emoji_type not in SEMANTIC_EMOJI_TYPES:
         raise ValueError(
             f"emoji_type not allowed: {emoji_type!r} "
             f"(allowed: {' '.join(sorted(SEMANTIC_EMOJI_TYPES))})")
     message_id, _open_id = resolve_target(target, db_path=db_path)
     token = (token_fn or get_tenant_access_token)()
-    return (add_fn or add_reaction)(token, message_id, emoji_type)
+    reaction_id = (add_fn or add_reaction)(token, message_id,
+                                           emoji_type)
+    return reaction_id, emoji_type
 
 
 def main(argv=None):
@@ -83,7 +107,7 @@ def main(argv=None):
         return 2
     target, emoji_type = argv
     try:
-        reaction_id = react(target, emoji_type)
+        reaction_id, emoji_type = react(target, emoji_type)
     except Exception as exc:  # noqa: BLE001（best-effort 如实报）
         print(f"react failed: {type(exc).__name__}: {exc}",
               file=sys.stderr)

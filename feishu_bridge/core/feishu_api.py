@@ -378,6 +378,18 @@ SEMANTIC_EMOJI_TYPES = frozenset({
     "EatingFood", "Sigh", "CRY", "SOB", "FROWN", "SHY",
     "SLEEP", "YAWN", "SICK", "THINKING", "SHOCKED", "Get",
     "LGTM", "OnIt", "SALUTE", "JIAYI",
+    # 2026-12-13 场景映射扩展（同出官方枚举；负面/粗鲁的
+    # ANGRY/SLAP/POOP/ThumbsDown 等不进白名单）
+    "SMIRK", "FACEPALM", "WITTY", "SMART", "TEASE", "CHUCKLE",
+    "INNOCENTSMILE", "EMBARRASSED", "DROOL", "MONEY", "KISS",
+    "WHAT", "XBLUSH", "SILENT", "SWEAT", "DROWSY", "SHAKE",
+    "HUSKY", "BEAR", "CALF", "HappyDragon", "GeneralSun",
+    "GeneralMoonRest", "Snowman", "BEER", "Drumstick", "Pepper",
+    "CANDIEDHAWS", "Lemon", "Soccer", "Basketball", "Movie",
+    "TV", "VRHeadset", "REDPACKET", "FORTUNE", "LUCK",
+    "FIREWORKS", "GoGoGo", "Partying", "Delighted",
+    "BeamingFace", "ThanksFace", "SaluteFace", "Shrug",
+    "StatusFlashOfInspiration", "OneSecond", "Yes", "OKR",
 })
 
 

@@ -585,3 +585,23 @@ bash tests_local/run_all.sh   # 全量测试 + 分支覆盖率 + coverage.json
 3. 看门狗：queue_api.watchdog_once 随 auto_renew 每60s扫，processing满120s发异常总结+选项卡（继续等/停止这条），去重列 watchdog_alert_at_ms，探针事件 guard_blocked。
 4. 自动进度：满60s无interim/首帧自动一句进度回执，去重 watchdog_progress_at_ms。
 探针新增「守窗阻塞」根因（排队认领>60s或guard_blocked事件）+优化建议。测试新增 test_guard_watchdog 2例，全量875/875 OK，覆盖率90%。
+
+## 守窗池负载均衡（2026-12-13 18:12 机主定版）
+- 机制：tools_local/guard_pool.py 池状态+软路由（槽1快答优先simple、长活行龄>10s兜底；槽2干活优先长任务、simple行龄>5s分担），wait_next claim前路由，queue_cli reply handled_by=guard:slotN，latency_probe 加守窗池维度（每槽轮次/端到端中位），hook payload 带 guard2_chat_id（.env FEISHU_GUARD2_CHAT_ID 待槽2旁聊创建后写入），守则定版双槽常驻/超时续守/rollover独立/长活等授权派单隔离不堵守窗。
+- 单守窗基线（池探针先行，最近50行）：端到端中位88.5s/P90 426s，入队→认领中位13.8s/P90 185.4s，槽1 18轮中位52.3s、槽2 0轮；阻塞事件 id120/121 排队认领280s/177s。
+- 混合负载模拟（长任务120s+连发5 simple+长任务60s+simple，同口径离散事件）：单守窗 端到端中位130.5s/P90 190s/认领等待中位122.5s/排队>5s 7轮/阻塞>60s 7；双守窗池 中位18.5s/P90 78s/认领等待中位7.5s/排队5轮/阻塞1。真实双槽对比待槽2旁聊常驻后探针积累。
+- 待办：主agent新建旁聊「飞书单聊2」发槽2守窗指令、写 .env FEISHU_GUARD2_CHAT_ID、hooks.update 同步守则。
+
+## 审批等待飞书通知（2026-12-13 18:14 机主定版）
+- 机制：守窗/worker 遇需审批/等人工确认，先 `queue_cli.py approval <id> <token> wait --subject --impact` 发飞书通知卡（事项/预计影响/去 Muse App 点，明确飞书点不了，卡失败回落文本）；批准/拒绝后 `approval ... resolved --result` 结果推回飞书并报等待时长。同事项重复 wait 去重，claim 围栏+出站白名单不变。系统审批卡本身不能在飞书批准，只通知。
+- 实现：queue_api.record_approval + POST /queue/<id>/approval；messages 加 approval_wait_at_ms/approval_subject/approval_resolved_at_ms；card_kit.build_approval_notice_card。
+- 探针：approval_wait/approval_resolved 事件（顺带补 guard_blocked/watchdog_progress 进 EVENTS，此前被忽略）；latency_probe 新增「审批等待」根因+分段秒数+建议。
+- 看门狗：120s 异常卡带审批提示（事项+去 App 点）。
+- 守则同步 prompt（hook 定义同步待主 agent hooks.update，守窗读守则文件生效）。
+- 测试：新增 test_approval_notice 5 例，全量通过覆盖率 90%。queue 重启新进程 health ok。
+
+## 语义 reaction 场景扩展（2026-12-13 18:24）
+- 用户反馈 reaction 单调（总点同一个）。根因：白名单 54 个但守则只举十来个例子，守窗惯性选 THUMBSUP。
+- 新增 `core/reaction_scenes.py`：22 场景（happy/laugh/praise/love/surprise/thinking/celebrate/comfort/food/weather/animal/work/thanks/encourage/greeting/tired/luck/sport/entertainment/agree/cute/oops）→多表情候选，中文别名；轮换状态 `reaction_rotation.json` 避开场景上次+全局最近 8 个。
+- 白名单扩至约 100 个（官方枚举核对，负面/粗鲁不进）；react 工具支持 `scene:<场景>`/中文场景名，直点枚举兼容，返回实际 emoji。
+- 守则改报场景不挑表情，克制原则不变。新增 test_reaction_scenes 6 例，全量 run_all exit 0、覆盖率 TOTAL 90%。演示：id144 点 OnIt+APPLAUSE、id143 点 THUMBSUP（praise 轮换起点）。

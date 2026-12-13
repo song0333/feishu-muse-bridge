@@ -180,7 +180,7 @@ class TestReaction(QueueBase):
             add_fn=lambda tok, mid, emoji: calls.append(
                 (tok, mid, emoji)) or "r1",
             token_fn=lambda: "tok")
-        self.assertEqual(out, "r1")
+        self.assertEqual(out, ("r1", "PARTY"))
         self.assertEqual(calls[0][2], "PARTY")
         other = self.insert(open_id="ou_someone_else")
         with self.assertRaises(ValueError):

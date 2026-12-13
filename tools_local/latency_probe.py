@@ -202,7 +202,22 @@ def execution_lines(done):
            if slow else "")
         + f"；agent 行 interim 总使用 {interim_all}/{len(agent)}",
         f"- 守窗（guard）回复长度：{_len_stat(guard)}",
-    ]
+    ] + pool_lines(done)
+
+
+def pool_lines(done):
+    """守窗池维度：每槽认领数/端到端中位（handled_by
+    guard:slotN；旧行 guard 无槽号计 slot1）。"""
+    lines = ["", "守窗池（负载均衡）："]
+    for slot in (1, 2):
+        marks = {f"guard:slot{slot}"} | ({"guard"} if slot == 1 else set())
+        rows = [r for r in done
+                if (r.get("handled_by") or "") in marks]
+        vals = segment_values(rows, "create_time_ms", "replied_at")
+        med = f"端到端中位{statistics.median(vals):.1f}s" if vals else "无样本"
+        role = "快答" if slot == 1 else "干活"
+        lines.append(f"- 槽{slot}（{role}）：{len(rows)} 轮，{med}")
+    return lines
 
 
 
@@ -220,6 +235,7 @@ _ADVICE = {
     "工具慢": "工具本身慢：先interim回执，长工具异步化或换快路径缓存",
     "发送重试": "发送失败重试：查send_error与接口限频，原文续发不改措辞",
     "卡住未收尾": "processing孤儿：清扫器已自动收尾/放回，查worker为何没reply",
+    "审批等待": "等机主在 Muse App 批准：飞书已推通知卡，批准后结果推回；长等转后台不堵守窗",
     "守窗阻塞": "守窗被长阻塞占住：等授权/长工具转后台不堵守窗，并行槽放宽自动开槽2，看门狗60s进度/120s异常卡",
 }
 
@@ -263,7 +279,14 @@ def diagnose(row, events=None, now_ms=None):
     stuck = (row.get("status") in ("processing", "sending")
              and create and total > THRESHOLDS["stuck"])
     cause = None
-    if any(e.get("event") == "guard_blocked" for e in events) or (
+    _ap_wait = _ms(row, "approval_wait_at_ms")
+    _ap_done = _ms(row, "approval_resolved_at_ms")
+    _ap_secs = ((_ap_done - _ap_wait) / 1000 if _ap_wait and _ap_done
+                else (now_ms - _ap_wait) / 1000 if _ap_wait else 0)
+    if _ap_secs > 30:
+        segs["审批等待"] = round(_ap_secs, 1)
+        cause = "审批等待"
+    elif any(e.get("event") == "guard_blocked" for e in events) or (
             segs.get("排队认领", 0) > 60):
         cause = "守窗阻塞"
     elif stuck:

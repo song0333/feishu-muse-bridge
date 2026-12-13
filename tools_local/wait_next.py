@@ -34,6 +34,7 @@ from feishu_bridge.core import worker_heartbeat  # noqa: E402
 from feishu_bridge.core.task_kind import media_kind  # noqa: E402,F401
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import guard_state  # noqa: E402
+import guard_pool  # noqa: E402
 
 LONG_KEYWORDS = ("语音", "视频", "生成", "调研", "文件", "生图",
                  "图片", "讲故事", "TTS", "下载")
@@ -298,6 +299,17 @@ def wait(timeout=900, interval=0.5, exclude_ids=(), path=None,
                 sleep(min(interval, deadline - clock()))
                 continue
             if claim:
+                # 守窗池软路由：槽1快答/槽2干活，行龄兜底防饿死；
+                # 本槽不接的行留给另一槽，继续守不空转返回。
+                routed = guard_pool.route_rows(rows, slot)
+                if not routed:
+                    if deadline - clock() <= 0:
+                        clear()
+                        _log("timeout", waited_s=int(clock() - started))
+                        return [], True
+                    sleep(min(interval, deadline - clock()))
+                    continue
+                rows = routed
                 rows = auto_claim(rows, claim_fn)
                 if not rows:
                     # 全被另一守窗/worker 抢走：继续守，不空转返回；

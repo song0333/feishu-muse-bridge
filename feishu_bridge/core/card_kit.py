@@ -303,3 +303,25 @@ def build_choice_card(question, options, selected=None,
             btn["text"]["content"] = "✓ " + opt[:58]
         elements.append(btn)
     return _card(elements)
+
+
+def build_approval_notice_card(subject, impact="", state="wait",
+                               wait_secs=None):
+    """审批等待通知卡：只通知不批准（系统审批卡只能在 Muse App 点）。"""
+    subject = str(subject or "待批准操作")[:200]
+    if state == "resolved":
+        head = "**审批已有结果**"
+        lines = [head, f"事项：{subject}"]
+        if impact:
+            lines.append(f"结果：{str(impact)[:300]}")
+        if wait_secs is not None:
+            lines.append(f"等待约 {max(0, int(wait_secs))} 秒。")
+    else:
+        lines = ["**有操作在等你批准**", f"事项：{subject}"]
+        if impact:
+            lines.append(f"预计影响：{str(impact)[:300]}")
+        lines.append("请去 Muse App 点审批卡；飞书这边点不了，"
+                     "批准/拒绝后结果会推回这里。")
+    card = _card([_md("\n\n".join(lines))])
+    card["config"]["summary"] = {"content": "审批等待通知"}
+    return card

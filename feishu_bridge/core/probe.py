@@ -16,7 +16,8 @@ EVENTS = (
     "tool_start", "tool_end", "gen_done", "reply_started",
     "first_frame", "finalized", "send_receipt", "send_retry",
     "heartbeat", "rollover", "orphan_closed", "released_stale",
-    "interim",
+    "interim", "guard_blocked", "watchdog_progress",
+    "approval_wait", "approval_resolved",
 )
 
 DDL = """

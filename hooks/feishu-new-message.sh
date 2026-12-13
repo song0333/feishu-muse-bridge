@@ -121,6 +121,7 @@ date +%s > "$BRIDGE_DIR/hook_last_run" || true
 
 DM_CHAT_ID=""
 GUARD_CHAT_ID=""
+GUARD2_CHAT_ID=""
 PROGRESS_CARD_ON=0
 PREWARM_ON=0
 PREWARM_HOURS=""
@@ -145,6 +146,7 @@ if [[ -f "$BRIDGE_DIR/.env" ]]; then
   # 唤醒的 worker 先去旁聊拉起守窗（chat.send_message），
   # 预热复用同一路径。未配置则退回旧行为（worker 自己守）。
   GUARD_CHAT_ID="$(grep -m1 '^FEISHU_GUARD_CHAT_ID=' "$BRIDGE_DIR/.env" | cut -d= -f2- || true)"
+  GUARD2_CHAT_ID="$(grep -m1 '^FEISHU_GUARD2_CHAT_ID=' "$BRIDGE_DIR/.env" | cut -d= -f2- || true)"
 fi
 
 NOW=$(date +%s)
@@ -331,7 +333,7 @@ c.commit()
   # 上面已抑制唤醒，不会重复开。并发上限 2 仍由 cap 守。
   local guard_slot=1
   [[ "$PARALLEL_WAKE" -eq 1 ]] && guard_slot=2
-  payload=$(printf '%s' "$row_json" | jq -c --argjson stuck "$stuck" --argjson parallel "$parallel" --argjson processing "$PROC_COUNT" --argjson simple "$simple" --argjson revive "$revive" --arg guard_chat "$GUARD_CHAT_ID" --argjson media_long "$media_long" --arg media_kind "$media_kind" --argjson guard_slot "$guard_slot" '. + {stuck: $stuck, parallel: $parallel, processing_count: $processing, simple: $simple, revive_guard: $revive, guard_chat_id: $guard_chat, media_long: $media_long, media_kind: $media_kind, guard_slot: $guard_slot}')
+  payload=$(printf '%s' "$row_json" | jq -c --argjson stuck "$stuck" --argjson parallel "$parallel" --argjson processing "$PROC_COUNT" --argjson simple "$simple" --argjson revive "$revive" --arg guard_chat "$GUARD_CHAT_ID" --arg guard2_chat "$GUARD2_CHAT_ID" --argjson media_long "$media_long" --arg media_kind "$media_kind" --argjson guard_slot "$guard_slot" '. + {stuck: $stuck, parallel: $parallel, processing_count: $processing, simple: $simple, revive_guard: $revive, guard_chat_id: $guard_chat, guard2_chat_id: $guard2_chat, media_long: $media_long, media_kind: $media_kind, guard_slot: $guard_slot}')
   log "new feishu message" "$payload"
   wake "new feishu message $row_id" "$payload"
 }

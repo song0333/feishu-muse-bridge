@@ -156,6 +156,9 @@ def ensure_columns(conn):
             ("send_receipt_at_ms", "ALTER TABLE messages ADD COLUMN send_receipt_at_ms INTEGER DEFAULT 0"),
             ("watchdog_progress_at_ms", "ALTER TABLE messages ADD COLUMN watchdog_progress_at_ms INTEGER DEFAULT 0"),
             ("watchdog_alert_at_ms", "ALTER TABLE messages ADD COLUMN watchdog_alert_at_ms INTEGER DEFAULT 0"),
+            ("approval_wait_at_ms", "ALTER TABLE messages ADD COLUMN approval_wait_at_ms INTEGER DEFAULT 0"),
+            ("approval_subject", "ALTER TABLE messages ADD COLUMN approval_subject TEXT DEFAULT ''"),
+            ("approval_resolved_at_ms", "ALTER TABLE messages ADD COLUMN approval_resolved_at_ms INTEGER DEFAULT 0"),
         ):
             if col not in cols:
                 try:
@@ -843,6 +846,119 @@ def sweep_orphans(conn, now):
     return closed, released
 
 
+def approval_notice_text(subject, impact="", state="wait",
+                         wait_secs=None):
+    subject = str(subject or "待批准操作")[:200]
+    if state == "resolved":
+        text = f"审批已有结果：{subject}。"
+        if impact:
+            text += f"结果：{str(impact)[:300]}。"
+        if wait_secs is not None:
+            text += f"等待约 {max(0, int(wait_secs))} 秒。"
+        return text
+    text = f"有操作在等你批准：{subject}。"
+    if impact:
+        text += f"预计影响：{str(impact)[:300]}。"
+    return text + "请去 Muse App 点审批卡；飞书这边点不了，批准/拒绝后结果会推回这里。"
+
+
+def _send_approval_card(chat_id, open_id, subject, impact, state,
+                        wait_secs, uuid_scope):
+    """发审批通知卡，失败回落普通文本。返回是否送达。"""
+    try:
+        from feishu_bridge.core import progress_card
+        from feishu_bridge.core.card_kit import (
+            build_approval_notice_card)
+        from feishu_bridge.core.feishu_api import api_request
+        rtype, rid = progress_card._check_target(chat_id, open_id)
+        token = get_tenant_access_token()
+        body = {"receive_id": rid, "msg_type": "interactive",
+                "content": json.dumps(build_approval_notice_card(
+                    subject, impact, state, wait_secs),
+                    ensure_ascii=False),
+                "uuid": make_uuid(uuid_scope, 0, subject)}
+        api_request("POST",
+                    f"/im/v1/messages?receive_id_type={rtype}",
+                    token, "send approval notice card", body=body)
+        return True
+    except Exception as exc:  # noqa: BLE001（回落文本不丢通知）
+        print(f"[approval] card failed, fallback text: {exc}")
+        sent, _n, _e = send_reply_to_feishu(
+            chat_id,
+            [approval_notice_text(subject, impact, state, wait_secs)],
+            uuid_scope=uuid_scope)
+        return bool(sent)
+
+
+def record_approval(row_id, given_token, state, subject="",
+                    impact="", result="", send_card=None, now=None):
+    """审批等待/结果通知。返回 (http_status, body)。
+
+    wait：落 approval_wait_at_ms+subject、探针 approval_wait、
+    发通知卡（同事项重复 wait 去重不重发）。
+    resolved：算等待时长、探针 approval_resolved、结果推回飞书。
+    系统审批卡本身不能在飞书批准，这里只通知。
+    """
+    if state not in ("wait", "resolved"):
+        return 400, {"error": "state must be wait|resolved"}
+    subject = str(subject or "")[:200]
+    now_ms = int((now if now is not None else time.time()) * 1000)
+    conn = _connect()
+    try:
+        row = conn.execute(
+            "SELECT chat_id, open_id, status, claim_token, "
+            "approval_wait_at_ms, approval_subject, "
+            "approval_resolved_at_ms FROM messages WHERE id=?",
+            (row_id,)).fetchone()
+        if not row:
+            return 404, {"error": "message not found"}
+        (chat_id, open_id, status, stored_token, wait_ms,
+         old_subject, resolved_ms) = row
+        if status != "processing" or not (
+                given_token and stored_token and hmac.compare_digest(
+                    str(given_token), str(stored_token))):
+            return 409, {"error": "not claimed by this worker"}
+        try:
+            ensure_outbound_target(chat_id)
+        except ValueError:
+            if not sender_allowed(open_id):
+                return 403, {"error": "reply target not in allowlist"}
+        if state == "wait":
+            if wait_ms and not resolved_ms and \
+                    (not subject or subject == old_subject):
+                return 200, {"ok": True, "deduped": True,
+                             "approval_wait_at_ms": wait_ms}
+            subject = subject or old_subject or "待批准操作"
+            conn.execute(
+                "UPDATE messages SET approval_wait_at_ms=?, "
+                "approval_subject=?, approval_resolved_at_ms=0 "
+                "WHERE id=?", (now_ms, subject, row_id))
+            _probe.record(conn, row_id, "approval_wait", subject)
+            conn.commit()
+            send = send_card or _send_approval_card
+            sent = send(chat_id, open_id, subject, impact, "wait",
+                        None, f"q{row_id}-approval-{now_ms}")
+            return 200, {"ok": True, "deduped": False,
+                         "sent_to_feishu": bool(sent),
+                         "approval_wait_at_ms": now_ms}
+        subject = subject or old_subject or "待批准操作"
+        wait_secs = ((now_ms - wait_ms) / 1000 if wait_ms else None)
+        conn.execute(
+            "UPDATE messages SET approval_resolved_at_ms=? WHERE id=?",
+            (now_ms, row_id))
+        _probe.record(conn, row_id, "approval_resolved",
+                      f"{result or 'resolved'} wait{int(wait_secs or 0)}s")
+        conn.commit()
+        send = send_card or _send_approval_card
+        sent = send(chat_id, open_id, subject, result or impact,
+                    "resolved", wait_secs,
+                    f"q{row_id}-approval-done-{now_ms}")
+        return 200, {"ok": True, "sent_to_feishu": bool(sent),
+                     "wait_secs": wait_secs}
+    finally:
+        conn.close()
+
+
 # 处理看门狗（2026-12-13 守窗阻塞复盘 3/4 条，机制层不靠自觉）：
 # processing 满 60s 无 interim/首帧 → 自动一句进度回执；
 # 满 120s 仍无进展 → 异常总结文本 + 选项卡（继续等/停止）。
@@ -873,11 +989,16 @@ def watchdog_once(now=None, send_text=None, send_options=None):
         rows = conn.execute(
             "SELECT id, chat_id, open_id, content, first_claimed_at, "
             "interim_count, first_frame_at, watchdog_progress_at_ms, "
-            "watchdog_alert_at_ms FROM messages "
+            "watchdog_alert_at_ms, "
+            + ("approval_wait_at_ms, approval_subject, "
+               "approval_resolved_at_ms" if "approval_wait_at_ms" in cols
+               else "0, '', 0")
+            + " FROM messages "
             "WHERE status='processing' AND message_type!='card_action'"
         ).fetchall()
         for (row_id, chat_id, open_id, content, first_ms, interim,
-             first_frame, wd_prog, wd_alert) in rows:
+             first_frame, wd_prog, wd_alert, ap_wait, ap_subject,
+             ap_resolved) in rows:
             if not first_ms or not chat_id:
                 continue
             age = now - first_ms / 1000
@@ -891,6 +1012,11 @@ def watchdog_once(now=None, send_text=None, send_options=None):
                            else "，且没有任何进度回执")
                         + "。可能是长工具/等授权堵住了守窗。"
                         "你可以继续等，或停止这条。")
+                if ap_wait and not ap_resolved:
+                    text += (f"\n另：有操作在等你批准"
+                             f"（{ap_subject or '待批准操作'}），"
+                             "请去 Muse App 点审批卡，"
+                             "飞书这边点不了。")
                 cur = conn.execute(
                     "UPDATE messages SET watchdog_alert_at_ms=? "
                     "WHERE id=? AND COALESCE(watchdog_alert_at_ms,0)=0",
@@ -1501,6 +1627,18 @@ class Handler(BaseHTTPRequestHandler):
                                     "deduped": False,
                                     "interim_count": slot,
                                     "status": "processing"})
+
+        # POST /queue/<id>/approval：审批等待/结果飞书通知
+        # （只通知，系统审批卡只能在 Muse App 批准）。
+        if action == "approval":
+            status, body = record_approval(
+                row_id, given_token,
+                str(payload.get("state") or ""),
+                subject=str(payload.get("subject") or ""),
+                impact=str(payload.get("impact") or ""),
+                result=str(payload.get("result") or ""))
+            return self._json(status, body)
+
 
         # POST /queue/<id>/card-done：同样带令牌 + CAS。
         if action == "card-done":
