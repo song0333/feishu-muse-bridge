@@ -48,12 +48,19 @@ estimate_disconnect_epoch() {
 
 fix_unit() {
   local unit="$1" svc="$2"
-  if [[ ! -f "$SYSTEMD_DIR/$unit" ]]; then
+  if [[ ! -f "$SYSTEMD_DIR/$unit" ]] || grep -q '@BRIDGE_DIR@' "$SYSTEMD_DIR/$unit" 2>/dev/null; then
     # /etc 下的 unit 文件只会在虚拟机被替换时消失：这就是断线发生在
     # 看门狗停跑期间的信号（本轮之前没有任何 FAILED 轮询能观测到它）。
+    # 已装的 unit 里还留着 @BRIDGE_DIR@ 占位符同样按缺失处理：那是模板
+    # 被原样拷过去的坏 unit（WorkingDirectory 非绝对路径，systemd 拒绝
+    # 启动，2026-12-13 实测），不重装就永远起不来。
     UNIT_WAS_MISSING=1
     if [[ -f "$BRIDGE/systemd/$unit" ]]; then
-      cp "$BRIDGE/systemd/$unit" "$SYSTEMD_DIR/$unit" 2>/dev/null || { FAILED="$FAILED $svc:unit-copy-failed"; return; }
+      # systemd/ 里是模板，@BRIDGE_DIR@ 必须替换成仓库实际路径再装
+      # （与 systemd/install.sh 同一做法，含 | & \ 转义），不能原样 cp。
+      local bridge_esc
+      bridge_esc=$(printf '%s' "$BRIDGE" | sed 's/[|&\\]/\\&/g')
+      sed "s|@BRIDGE_DIR@|$bridge_esc|g" "$BRIDGE/systemd/$unit" > "$SYSTEMD_DIR/$unit" 2>/dev/null || { FAILED="$FAILED $svc:unit-copy-failed"; return; }
       systemctl daemon-reload 2>/dev/null || { FAILED="$FAILED $svc:daemon-reload-failed"; return; }
       systemctl enable "$unit" >/dev/null 2>&1 || true
       UNIT_REINSTALLED=1
