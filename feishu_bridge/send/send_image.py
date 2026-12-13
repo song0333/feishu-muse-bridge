@@ -12,6 +12,7 @@ from dotenv import load_dotenv
 
 from feishu_bridge.core.feishu_api import MEDIA_MAX_BYTES, MediaTooLargeError, check_media_size
 from feishu_bridge.core.feishu_util import parse_target, parse_uuid_opt
+from feishu_bridge.core.guard import ensure_outbound_target
 from feishu_bridge.core.path_guard import ensure_sendable
 
 load_dotenv(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), ".env"))
@@ -42,14 +43,11 @@ if size == 0:
     sys.exit(1)
 # A1：外发路径白名单（拒绝 .env、messages.db 等敏感路径与硬链接）。
 try:
-    ensure_sendable(IMAGE_PATH)
+    IMAGE_PATH = ensure_sendable(IMAGE_PATH)
+    # Marley P1-2：出站目标白名单，上传之前拦截。
+    receive_id_type, receive_id = ensure_outbound_target(CHAT_ID)
 except (ValueError, FileNotFoundError) as e:
     print(f"error: {e}", file=sys.stderr)
-    sys.exit(1)
-
-receive_id_type, receive_id = parse_target(CHAT_ID)
-if not receive_id:
-    print(f"error: 无效的目标 id：{CHAT_ID!r}", file=sys.stderr)
     sys.exit(1)
 
 client = lark.Client.builder().app_id(os.environ["FEISHU_APP_ID"]).app_secret(os.environ["FEISHU_APP_SECRET"]).build()
