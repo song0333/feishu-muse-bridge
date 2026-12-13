@@ -42,3 +42,25 @@ Thumbs.db
 
 # 内部设计文档,不公开
 doc/
+
+# Marley 离线测试（tests_local/ 本身保留，运行产物不提交）
+.venv-test/
+.coverage
+.coverage.*
+htmlcov/
+tests_local/coverage.json
+
+# Marley 本地运行状态（认领/守窗/心跳/缓存/个人上下文，绝不提交）
+.claim*.json
+.claim_state.json
+.claim_tokens*.json
+.voice_out_path
+guard_session*.json
+guard-handoff.md
+worker_heartbeat*.json
+shared-context.md
+bitable_registry.json
+fast_path_cache.json
+*.lock
+hook_last_run
+/0
