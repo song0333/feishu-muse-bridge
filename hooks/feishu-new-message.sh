@@ -83,10 +83,10 @@ c.commit()
 # 缺列默认值：needs_agent 默认 1（退回 A3 之前行为——send_failed 行
 # 交给 agent 处理，不静默丢行）；其余列默认 0。
 cols = {r[1] for r in c.execute(\"PRAGMA table_info(messages)\").fetchall()}
-opt = ((\"send_attempts\", \"0\"), (\"retry_at\", \"0\"), (\"first_attempt_at\", \"0\"), (\"needs_agent\", \"1\"), (\"last_wake_at\", \"0\"), (\"wake_attempts\", \"0\"))
+opt = ((\"send_attempts\", \"0\"), (\"retry_at\", \"0\"), (\"first_attempt_at\", \"0\"), (\"needs_agent\", \"1\"), (\"last_wake_at\", \"0\"), (\"wake_attempts\", \"0\"), (\"create_time_ms\", \"0\"))
 sel = \", \".join(cn if cn in cols else dflt + \" AS \" + cn for cn, dflt in opt)
 rows = c.execute(\"SELECT id, message_id, message_type, content, source, fast_path_failed_at, status, \" + sel + \" FROM messages WHERE status IN ('new', 'send_failed') ORDER BY CASE WHEN trim(content) LIKE '/stop%' OR trim(content) LIKE '/new%' THEN 0 ELSE 1 END, id ASC LIMIT 50\").fetchall()
-print(json.dumps([{'id': r[0], 'message_id': r[1], 'message_type': r[2], 'content': r[3], 'source': r[4], 'fast_path_failed_at': r[5], 'status': r[6], 'send_attempts': r[7] or 0, 'retry_at': r[8] or 0, 'first_attempt_at': r[9] or 0, 'needs_agent': r[10] or 0, 'last_wake_at': r[11] or 0, 'wake_attempts': r[12] or 0} for r in rows], ensure_ascii=False))
+print(json.dumps([{'id': r[0], 'message_id': r[1], 'message_type': r[2], 'content': r[3], 'source': r[4], 'fast_path_failed_at': r[5], 'status': r[6], 'send_attempts': r[7] or 0, 'retry_at': r[8] or 0, 'first_attempt_at': r[9] or 0, 'needs_agent': r[10] or 0, 'last_wake_at': r[11] or 0, 'wake_attempts': r[12] or 0, 'create_time_ms': r[13] or 0} for r in rows], ensure_ascii=False))
 # 并发/快慢分道 meta（第二行）：processing 计数/年龄/长任务/卡住行。
 fc = \"first_claimed_at\" if \"first_claimed_at\" in cols else \"0\"
 proc = c.execute(\"SELECT id, message_id, content, claimed_at, \" + fc + \" FROM messages WHERE status IN ('processing','sending')\").fetchall()
@@ -138,6 +138,9 @@ PROC_COUNT=$(printf '%s' "$META_JSON" | jq -r '.processing_count // 0' 2>/dev/nu
 PROC_AGE=$(printf '%s' "$META_JSON" | jq -r '.processing_age // 0' 2>/dev/null || echo 0)
 PROC_LONG=$(printf '%s' "$META_JSON" | jq -r '.processing_long // 0' 2>/dev/null || echo 0)
 UNCLAIMED_COUNT=$(printf '%s' "$ROWS_JSON" | jq -r 'length' 2>/dev/null || echo 0)
+# 最旧未认领行龄（无人接治理）：waiting 假活/双槽忙积压判定用。
+OLDEST_AGE=$(printf '%s' "$ROWS_JSON" | jq -r --argjson now "$(date +%s)" '[.[] | select(.create_time_ms > 0) | ($now - (.create_time_ms / 1000 | floor))] | if length == 0 then 0 else max end' 2>/dev/null || echo 0)
+[[ "$OLDEST_AGE" =~ ^[0-9]+$ ]] || OLDEST_AGE=0
 
 # B1：健康信号只在查询成功后写。doctor.py 以此判断 hook 是否还在跑
 # （30 秒内未更新 = hook 停了）；写失败不阻塞轮询。
@@ -184,15 +187,20 @@ NOW=$(date +%s)
 # 只抑制 wake；心跳过期（worker 崩溃/退出）自动恢复唤醒。
 HB_FRESH=0
 HB_STATE=""
+HB1_FRESH=0
+HB2_FRESH=0
 # 双守窗槽位（第六轮）：槽1 worker_heartbeat.json、槽2
 # worker_heartbeat2.json，任一新鲜即有守窗在岗；一槽
 # processing 长任务时另一槽 waiting 仍能接短问题。
+HB_SLOT=0
 for HB_FILE in "$BRIDGE_DIR/worker_heartbeat.json" "$BRIDGE_DIR/worker_heartbeat2.json"; do
+  HB_SLOT=$((HB_SLOT + 1))
   [[ -f "$HB_FILE" ]] || continue
   HB_UPDATED=$(jq -r '.updated_at // 0' "$HB_FILE" 2>/dev/null || echo 0)
   HB_ONE_STATE=$(jq -r '.state // ""' "$HB_FILE" 2>/dev/null || echo "")
   if [[ "$HB_UPDATED" =~ ^[0-9]+$ ]] && [[ $((NOW - HB_UPDATED)) -le 20 ]] && [[ $((NOW - HB_UPDATED)) -ge 0 ]]; then
     HB_FRESH=1
+    if [[ "$HB_SLOT" -eq 1 ]]; then HB1_FRESH=1; else HB2_FRESH=1; fi
     # waiting 优先：有空闲守窗就抑制唤醒，不看忙的那个。
     if [[ "$HB_ONE_STATE" == "waiting" || -z "$HB_STATE" ]]; then
       HB_STATE="$HB_ONE_STATE"
@@ -245,6 +253,11 @@ in_backoff() { # in_backoff <row_json>
   if [[ "$RACE_ON" -eq 1 && "$attempts" -eq 1 && "$PROC_COUNT" -eq 0 && $((NOW - last)) -ge 10 ]]; then
     return 1
   fi
+  # 无人接治理：无新鲜心跳时退避封顶 30s，守窗已死不
+  # 等满 90-600s 才重唤（夜间 hook 已在上方 silent）。
+  if [[ "$HB_FRESH" -eq 0 && $((NOW - last)) -ge 30 ]]; then
+    return 1
+  fi
   wait=$(backoff_secs "$attempts")
   [[ $((NOW - last)) -lt "$wait" ]]
 }
@@ -267,7 +280,11 @@ wake_row() {
   # 并发上限 2：已有 2 行 processing/sending 时新行 defer
   # （不记 wake 账，下轮再看），控制命令 /stop /new 例外
   # 必须能打断。快路径在 wake 前已跑，确定性问题不受 cap 影响。
-  if [[ "$PROC_COUNT" -ge 2 && "$content_trim" != /stop* && "$content_trim" != /new* && "$content_trim" != "停止" && "$content_trim" != "新话题" ]]; then
+  TEMP_WAKE=0
+  if [[ "$PROC_COUNT" -ge 2 && "$OLDEST_AGE" -ge 60 ]]; then
+    TEMP_WAKE=1  # 双槽忙积压超60s：临时槽绕 cap 接最旧行
+  fi
+  if [[ "$PROC_COUNT" -ge 2 && "$TEMP_WAKE" -ne 1 && "$content_trim" != /stop* && "$content_trim" != /new* && "$content_trim" != "停止" && "$content_trim" != "新话题" ]]; then
     DEFERRED_CAP=1
     log "wake deferred concurrency cap" "$(jq -cn --argjson id "$row_id" --argjson processing "$PROC_COUNT" '{id: $id, processing: $processing}')" || true
     return 0
@@ -285,6 +302,13 @@ wake_row() {
       if [[ "$PROC_LONG" -eq 1 || "$PROC_AGE" -ge 30 || "$UNCLAIMED_COUNT" -gt 1 ]]; then
         PARALLEL_WAKE=1
       fi
+    fi
+    # 无人接治理：waiting 心跳新鲜但最旧行超15s 没人认领
+    # =假活，不再抑制，临时唤醒接管；双槽忙积压超30s 同理。
+    if [[ "$OLDEST_AGE" -gt 15 && "$HB_STATE" == "waiting" ]]; then
+      PARALLEL_WAKE=1; TEMP_WAKE=1
+    elif [[ "$OLDEST_AGE" -ge 30 && "$PROC_COUNT" -ge 2 ]]; then
+      PARALLEL_WAKE=1; TEMP_WAKE=1
     fi
     if [[ "$PARALLEL_WAKE" -ne 1 ]]; then
       SUPPRESSED=1
@@ -337,6 +361,19 @@ c.commit()
   if [[ "$HB_FRESH" -eq 0 && -n "$GUARD_CHAT_ID" ]]; then
     revive=true
   fi
+  # 过期槽清单：任一槽心跳过期就带上，worker 逐槽拉起。
+  local revive_slots='[]'
+  if [[ "$HB1_FRESH" -eq 0 && -n "$GUARD_CHAT_ID" ]]; then
+    revive_slots=$(printf '%s' "$revive_slots" | jq -c '. + [1]')
+    revive=true
+  fi
+  if [[ "$HB2_FRESH" -eq 0 && -n "$GUARD2_CHAT_ID" ]]; then
+    revive_slots=$(printf '%s' "$revive_slots" | jq -c '. + [2]')
+    revive=true
+  fi
+  if [[ "${TEMP_WAKE:-0}" -eq 1 || "$OLDEST_AGE" -gt 15 ]]; then
+    PYTHONPATH="$BRIDGE_DIR" "$FP_PY" -m feishu_bridge.core.guard_health record "$DB" "$row_id" "oldest_age${OLDEST_AGE}s proc${PROC_COUNT}" >/dev/null 2>&1 || true
+  fi
   # 生图/视频/TTS 长任务标记：worker 认领当下先 interim 回执
   # 再调工具（prompt 硬流程），不让机主干等生成。
   local media_long=false media_kind=""
@@ -357,7 +394,8 @@ c.commit()
   # 上面已抑制唤醒，不会重复开。并发上限 2 仍由 cap 守。
   local guard_slot=1
   [[ "$PARALLEL_WAKE" -eq 1 ]] && guard_slot=2
-  payload=$(printf '%s' "$row_json" | jq -c --argjson stuck "$stuck" --argjson parallel "$parallel" --argjson processing "$PROC_COUNT" --argjson simple "$simple" --argjson revive "$revive" --arg guard_chat "$GUARD_CHAT_ID" --arg guard2_chat "$GUARD2_CHAT_ID" --argjson media_long "$media_long" --arg media_kind "$media_kind" --argjson guard_slot "$guard_slot" '. + {stuck: $stuck, parallel: $parallel, processing_count: $processing, simple: $simple, revive_guard: $revive, guard_chat_id: $guard_chat, guard2_chat_id: $guard2_chat, media_long: $media_long, media_kind: $media_kind, guard_slot: $guard_slot}')
+  [[ "${TEMP_WAKE:-0}" -eq 1 ]] && guard_slot=3
+  payload=$(printf '%s' "$row_json" | jq -c --argjson stuck "$stuck" --argjson parallel "$parallel" --argjson processing "$PROC_COUNT" --argjson simple "$simple" --argjson revive "$revive" --arg guard_chat "$GUARD_CHAT_ID" --arg guard2_chat "$GUARD2_CHAT_ID" --argjson media_long "$media_long" --arg media_kind "$media_kind" --argjson guard_slot "$guard_slot" --argjson revive_slots "$revive_slots" --argjson temp_wake "${TEMP_WAKE:-0}" '. + {stuck: $stuck, parallel: $parallel, processing_count: $processing, simple: $simple, revive_guard: $revive, guard_chat_id: $guard_chat, guard2_chat_id: $guard2_chat, media_long: $media_long, media_kind: $media_kind, guard_slot: $guard_slot, revive_slots: $revive_slots, temp_wake: ($temp_wake == 1)}')
   log "new feishu message" "$payload"
   wake "new feishu message $row_id" "$payload"
 }

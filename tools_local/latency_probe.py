@@ -206,19 +206,39 @@ def execution_lines(done):
 
 
 def pool_lines(done):
-    """守窗池维度：每槽认领数/端到端中位（handled_by
-    guard:slotN；旧行 guard 无槽号计 slot1）。"""
+    """守窗池维度：每槽轮次/占比/simple 占比/端到端中位 +
+    均衡判定（handled_by guard:slotN；旧 guard 计 slot1）。"""
     lines = ["", "守窗池（负载均衡）："]
+    slot_rows = {}
     for slot in (1, 2):
         marks = {f"guard:slot{slot}"} | ({"guard"} if slot == 1 else set())
-        rows = [r for r in done
-                if (r.get("handled_by") or "") in marks]
+        slot_rows[slot] = [r for r in done
+                           if (r.get("handled_by") or "") in marks]
+    try:
+        sys.path.insert(0, BRIDGE_DIR)
+        from feishu_bridge.core.pool_balance import balance_metrics
+        metrics = balance_metrics({
+            slot: [{**r, "simple": _is_simple(r)} for r in rows]
+            for slot, rows in slot_rows.items()})
+    except Exception:  # noqa: BLE001
+        metrics = None
+    for slot in (1, 2):
+        rows = slot_rows[slot]
         vals = segment_values(rows, "create_time_ms", "replied_at")
         med = f"端到端中位{statistics.median(vals):.1f}s" if vals else "无样本"
         role = "快答" if slot == 1 else "干活"
-        lines.append(f"- 槽{slot}（{role}）：{len(rows)} 轮，{med}")
+        extra = ""
+        if metrics and metrics["total"]:
+            m = metrics["slots"][slot]
+            extra = (f"，占比{m['share'] * 100:.0f}%"
+                     f"，simple占{m['simple_share'] * 100:.0f}%")
+        lines.append(f"- 槽{slot}（{role}）：{len(rows)} 轮{extra}，{med}")
+    if metrics and metrics["imbalanced"]:
+        lines.append("- 均衡判定：不均衡（总轮次≥10 且有槽占比<25%），"
+                     "查路由/心跳，快答槽应优先吃 simple")
+    elif metrics and metrics["total"] >= 10:
+        lines.append("- 均衡判定：均衡")
     return lines
-
 
 
 # ---- 异常自动诊断（2026-12-13 可定位升级）----
@@ -237,6 +257,7 @@ _ADVICE = {
     "卡住未收尾": "processing孤儿：清扫器已自动收尾/放回，查worker为何没reply",
     "审批等待": "等机主在 Muse App 批准：飞书已推通知卡，批准后结果推回；长等转后台不堵守窗",
     "守窗阻塞": "守窗被长阻塞占住：等授权/长工具转后台不堵守窗，并行槽放宽自动开槽2，看门狗60s进度/120s异常卡",
+    "无人接": "无人接：心跳过期自动拉起守窗、双槽忙积压开临时槽、退避封顶30s；查守窗心跳与 hook 是否在跑",
 }
 
 
@@ -302,6 +323,8 @@ def diagnose(row, events=None, now_ms=None):
     if _ap_secs > 30:
         segs["审批等待"] = round(_ap_secs, 1)
         cause = "审批等待"
+    elif any(e.get("event") == "no_receiver" for e in events):
+        cause = "无人接"
     elif any(e.get("event") == "guard_blocked" for e in events) or (
             segs.get("排队认领", 0) > 60):
         cause = "守窗阻塞"

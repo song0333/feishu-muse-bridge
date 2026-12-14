@@ -53,6 +53,8 @@ from feishu_bridge.core.feishu_util import (DEFAULT_TEXT_CHUNK_LIMIT, chunk_text
                          strip_markdown)
 from feishu_bridge.core import night_sleep as _night
 from feishu_bridge.core import probe as _probe
+from feishu_bridge.core import guard_health as _gh
+from feishu_bridge.core.reply_length import enforce_simple_reply
 from feishu_bridge.core.guard import (ensure_mentions_allowed,
                                     ensure_outbound_target, sender_allowed,
                                     tighten_permissions)
@@ -991,6 +993,18 @@ def watchdog_once(now=None, send_text=None, send_options=None):
         cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)")}
         if "watchdog_progress_at_ms" not in cols:
             return 0, 0
+        # 无人接探针：new 行积压超 60s 记 no_receiver（去重），
+        # hook 负责拉起/临时唤醒，这里只留可观测证据。
+        if "create_time_ms" in cols:
+            for (nid, cms) in conn.execute(
+                    "SELECT id, create_time_ms FROM messages "
+                    "WHERE status='new' AND create_time_ms>0 "
+                    "AND create_time_ms<?",
+                    ((now - 60) * 1000,)).fetchall():
+                _gh.record_no_receiver(
+                    conn, nid,
+                    f"unclaimed age{now - cms // 1000}s")
+            conn.commit()
         rows = conn.execute(
             "SELECT id, chat_id, open_id, content, first_claimed_at, "
             "interim_count, first_frame_at, watchdog_progress_at_ms, "
@@ -1348,13 +1362,25 @@ class Handler(BaseHTTPRequestHandler):
                 row = conn.execute(
                     "SELECT chat_id, status, sent_chunks, reply_text, "
                     "message_id, ack_reaction_id, open_id, claim_token, "
-                    "progress_card_message_id, progress_card_state "
+                    "progress_card_message_id, progress_card_state, "
+                    "content, message_type "
                     "FROM messages WHERE id=?", (row_id,)).fetchone()
                 if not row:
                     return self._json(404, {"error": "message not found"})
                 (chat_id, status, sent_chunks, stored_reply, message_id,
                  ack_reaction_id, row_open_id, stored_token,
-                 progress_card_id, progress_card_state) = row
+                 progress_card_id, progress_card_state,
+                 row_content, row_msg_type) = row
+                # simple 硬限 3 句/150 字机制层（豁免结构/标记）；
+                # silent 合并行不截（占位文本）。
+                if not payload.get("silent"):
+                    reply_text, _trimmed, _treason = \
+                        enforce_simple_reply(
+                            row_msg_type, row_content, reply_text)
+                    if _trimmed:
+                        _probe.record(conn, row_id,
+                                      "simple_trimmed", _treason)
+                        conn.commit()
                 if status != "processing" or not self._token_ok(given_token, stored_token):
                     return self._json(409, {"error": "not claimed by this worker (stale or missing claim_token)"})
                 # silent：连发合并时被合并行只标 done 不发送

@@ -36,7 +36,7 @@ class RouteTest(unittest.TestCase):
             [2])
 
     def test_slot2_shares_old_simple(self):
-        rows = [row(1, True, age_ms=6_000)]
+        rows = [row(1, True, age_ms=16_000)]
         self.assertEqual(
             [r["id"] for r in guard_pool.route_rows(rows, 2, NOW)],
             [1])

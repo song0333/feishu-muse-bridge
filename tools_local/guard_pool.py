@@ -22,27 +22,17 @@ BRIDGE_DIR = os.path.dirname(os.path.dirname(
 
 ROLES = {1: "fast", 2: "work"}
 FAST_FALLBACK_MS = 10_000   # 槽1兜底接长活的行龄阈值
-WORK_SIMPLE_MS = 5_000      # 槽2分担 simple 的行龄阈值
+WORK_SIMPLE_MS = 15_000     # 槽2分担 simple 行龄（core 同口径）
 
 
 def route_rows(rows, slot, now_ms=None):
-    """按槽位标签过滤本轮可认领行。返回子集（保持原序）；
-    空集表示本槽本轮不接（继续守，等另一槽/行龄到期）。"""
-    if slot not in ROLES or not rows:
-        return list(rows)
-    now_ms = now_ms if now_ms is not None else int(time.time() * 1000)
-
-    def age(r):
-        c = r.get("create_time_ms") or 0
-        return now_ms - c if c else 0
-
-    if slot == 1:
-        picked = [r for r in rows if r.get("simple")
-                  or age(r) >= FAST_FALLBACK_MS]
-        return picked
-    picked = [r for r in rows if not r.get("simple")
-              or age(r) >= WORK_SIMPLE_MS]
-    return picked
+    """路由均衡在 core.pool_balance（快答优先吃 simple、
+    槽2 simple 分担窗口放宽、槽3 临时槽全接）。"""
+    import sys as _sys
+    if BRIDGE_DIR not in _sys.path:
+        _sys.path.insert(0, BRIDGE_DIR)
+    from feishu_bridge.core.pool_balance import route_rows as _r
+    return _r(rows, slot, now_ms)
 
 
 def _read_json(path):

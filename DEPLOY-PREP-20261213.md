@@ -618,3 +618,10 @@ bash tests_local/run_all.sh   # 全量测试 + 分支覆盖率 + coverage.json
 - 晚安/早安普通文本气泡不建卡：23 点档首次 tick 发「晚安。」（半夜重启不补发），08:00 恢复发「早安。」（有积压带「夜间积压 N 条消息，我开始处理了」），每期一次、失败下轮重试、状态 night_sleep_state.json 原子写 0600。
 - 探针 sleep_start/sleep_end/wake_greeting 事件；latency_probe 诊断扣夜间重叠，夜间等待不算阻塞。
 - 测试 test_night_sleep 10 例；守则文件已同步（hook 定义 prompt 待主 agent hooks.update）；hook 脚本已同步 ~/hooks/scripts，queue 已重启 health ok。
+
+## 前三件优化：无人接/生成长度/池均衡（2026-12-14）
+- 1 无人接治理：core/guard_health.py 纯判定。waiting 心跳新鲜但最旧行>15s 不认领=假活，hook 不再抑制、临时槽（guard_slot=3/temp_wake）接管；双槽忙积压≥30s 临时唤醒、并发上限满且行龄≥60s 绕 cap；无新鲜心跳唤醒退避封顶 30s（旧 90-600s）；revive_slots 逐槽拉起过期守窗；探针 no_receiver 事件（hook 记+queue 看门狗扫 new>60s 去重记），latency_probe 新增「无人接」根因。夜间休眠 hook 上方 silent、判定 night 一律不拉起。
+- 2 生成长度：core/reply_length.py，queue reply 发送前机制校验 simple 硬限 3 句/150 字，超限截前 3 句（句界收、单句超长硬截省略号），记 simple_trimmed 探针。豁免：选项/追问/动作/思考标记、markdown 结构/链接/代码/列表、原文>600 字（非 simple 长答防毁信息）、silent 占位。守则收紧写前数句数。
+- 3 池路由均衡：core/pool_balance.py，槽1 simple 优先（旧行优先）+长活行龄≥10s 兜底排后；槽2 长活优先，simple 积压≥3 或行龄≥15s（旧 5s，槽2 抢 simple 致槽1 闲）才分担；槽3 临时全接 simple 优先。guard_pool 改委托 core。探针池维度加占比/simple 占比/均衡判定（总≥10 且槽占比<25% 标不均衡；实测槽1 8%/槽2 92% 正确报警）。
+- 测试：新增 test_opt_top3 35 例（判定边界/夜间不误拉起/去重/截断豁免/路由排序/均衡指标/探针集成），test_guard_pool 分担阈值更新 15s。全量 940/940 OK，覆盖率 TOTAL 90%（中途 1 例 gateway timer flaky 单跑通过、重跑全绿）。
+- 部署：hook 同步 ~/hooks/scripts，queue 重启双服务 active、health ok。守则文件已同步（hook 定义 prompt 待主 agent hooks.update）。
