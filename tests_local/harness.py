@@ -46,6 +46,11 @@ _ENV = {
     # post 气泡离线默认关（防旧用例中长回复真外呼；相关用例
     # 自行 patch.dict 开，生产默认开）
     "FEISHU_POST_BUBBLE": "0",
+    # 夜间休眠离线默认关（防用例随时段漂移；相关用例自行开，
+    # 生产默认开 23:00-08:00 Asia/Shanghai）
+    "FEISHU_NIGHT_SLEEP": "0",
+    "FEISHU_NIGHT_SLEEP_STATE": os.path.join(
+        TMP, "night_sleep_state.json"),
 }
 for _k, _v in _ENV.items():
     os.environ.setdefault(_k, _v)

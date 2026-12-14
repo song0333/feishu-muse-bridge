@@ -241,27 +241,28 @@ read_backfill() {
 # 不可把一次可能丢消息的断线静默掉。旧格式（无 chats/total_enqueued，
 # 只有顶层 found/enqueued）同样适用。
 # 需要通知：total_enqueued>0，或任一会话 skipped_overflow>0，
-# 或任一会话 error 非空，或 truncated=true，或 discovery_error 非空。
+# 或任一会话 error 非空，或 truncated=true。
+# discovery_error 不触发：群聊权限按最小权限原则故意未开，会话发现
+# 每次重启都报权限错误；把它算用户影响等于每次重启必推恢复通知。
+# 私聊回补本身干净时重启必须静默，discovery_error 只留日志/wss_status。
 # 不需要通知：回补扫描完成、found/enqueued/overflow 均为 0 且无错误。
 backfill_needs_notify() {
   local bf="${1:-null}"
   if [[ -z "$bf" || "$bf" == "null" ]]; then
     return 0
   fi
-  local total overflow truncated has_error discovery_error has_chat_truncated
+  local total overflow truncated has_error has_chat_truncated
   total=$(printf '%s' "$bf" | jq -r '(.total_enqueued // .enqueued // 0)' 2>/dev/null || echo 0)
   overflow=$(printf '%s' "$bf" | jq -r '((.chats // [] | map(.skipped_overflow // 0) | add // 0) + (.skipped_overflow // 0))' 2>/dev/null || echo 0)
   truncated=$(printf '%s' "$bf" | jq -r '(.truncated // false)' 2>/dev/null || echo false)
   has_error=$(printf '%s' "$bf" | jq -r 'if ((.chats // []) | map(select(.error != null)) | length) > 0 then "1" else "0" end' 2>/dev/null || echo 0)
-  discovery_error=$(printf '%s' "$bf" | jq -r '(.discovery_error // null)' 2>/dev/null || echo null)
   # 注意：顶层 truncated 只在会话循环本身超时才置位，某会话内部扫到一半
   # 超时只置该会话的 chats[].truncated，不会冒泡到顶层，这里要一起查。
   has_chat_truncated=$(printf '%s' "$bf" | jq -r 'if ((.chats // []) | map(select(.truncated == true)) | length) > 0 then "1" else "0" end' 2>/dev/null || echo 0)
   case "$total" in ''|*[!0-9-]*) total=0 ;; esac
   case "$overflow" in ''|*[!0-9-]*) overflow=0 ;; esac
   if [[ "$total" -gt 0 || "$overflow" -gt 0 || "$truncated" == "true" \
-        || "$has_chat_truncated" == "1" || "$has_error" == "1" \
-        || "$discovery_error" != "null" ]]; then
+        || "$has_chat_truncated" == "1" || "$has_error" == "1" ]]; then
     return 0
   fi
   return 1
@@ -461,6 +462,19 @@ for rid, mid, status, created_at, last_wake in rows:
 print(json.dumps(out))
 PYEOF
 }
+
+# 夜间休眠：积压行不唤醒（23:00-08:00 Asia/Shanghai，开关
+# FEISHU_NIGHT_SLEEP=0 关闭）；服务恢复/真找回通知保留紧急例外。
+NIGHT_SLEEP_ON=1
+if [[ -f "$BRIDGE/.env" ]] && grep -q '^FEISHU_NIGHT_SLEEP=0' "$BRIDGE/.env"; then
+  NIGHT_SLEEP_ON=0
+fi
+if [[ "$NIGHT_SLEEP_ON" -eq 1 ]]; then
+  SH_HOUR=$((10#$(TZ=Asia/Shanghai date +%H)))
+  if [[ "$SH_HOUR" -ge 23 || "$SH_HOUR" -lt 8 ]]; then
+    silent "feishu bridge healthy (night sleep, stale wake suppressed)"
+  fi
+fi
 
 STALE_JSON=$(stale_rows_json)
 STALE_COUNT=$(printf '%s' "$STALE_JSON" | jq 'length' 2>/dev/null || echo 0)

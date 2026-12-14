@@ -27,6 +27,30 @@ if ! flock -n 9; then
   silent "hook already running"
 fi
 
+# 夜间休眠（2026-12-14 机主定版）：23:00-08:00 Asia/Shanghai
+# hook 不唤醒、不跑快路径/卡住检查，入队照常积压；开关
+# FEISHU_NIGHT_SLEEP=0 关闭（默认开）。08:00 后首轮 tick 发
+# 早安积压汇报（有积压才发），随后正常处理积压。
+NIGHT_SLEEP_ON=1
+if [[ -f "$BRIDGE_DIR/.env" ]] && grep -q '^FEISHU_NIGHT_SLEEP=0' "$BRIDGE_DIR/.env"; then
+  NIGHT_SLEEP_ON=0
+fi
+if [[ "$NIGHT_SLEEP_ON" -eq 1 ]]; then
+  SH_HOUR=$((10#$(TZ=Asia/Shanghai date +%H)))
+  if [[ "$SH_HOUR" -ge 23 || "$SH_HOUR" -lt 8 ]]; then
+    PYTHONPATH="$BRIDGE_DIR" "$BRIDGE_DIR/.venv/bin/python" -m feishu_bridge.core.night_sleep >/dev/null 2>&1 || true
+    date +%s > "$BRIDGE_DIR/hook_last_run" || true
+    silent "feishu night sleep 23:00-08:00 Asia/Shanghai"
+  fi
+  # 白天首轮：状态显示睡过或上午未问候时 tick（积压早安汇报）
+  if [[ "$SH_HOUR" -ge 8 && "$SH_HOUR" -lt 12 ]]; then
+    TODAY=$(TZ=Asia/Shanghai date +%F)
+    if ! grep -q "\"greeted_period\": \"$TODAY\"" "$BRIDGE_DIR/night_sleep_state.json" 2>/dev/null; then
+      PYTHONPATH="$BRIDGE_DIR" "$BRIDGE_DIR/.venv/bin/python" -m feishu_bridge.core.night_sleep >/dev/null 2>&1 || true
+    fi
+  fi
+fi
+
 # B1 健康信号不在此处写：见下方查询成功后的写入。查询失败时 hook_last_run
 # 必须停在旧值，否则 doctor.py 会误判 hook 健康（2026-12-09 盲区事故中
 # hook_last_run 每轮照写，doctor 全程报 hook 正常）。

@@ -18,6 +18,7 @@ EVENTS = (
     "heartbeat", "rollover", "orphan_closed", "released_stale",
     "interim", "guard_blocked", "watchdog_progress",
     "approval_wait", "approval_resolved",
+    "sleep_start", "sleep_end", "wake_greeting",
 )
 
 DDL = """

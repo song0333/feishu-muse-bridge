@@ -32,6 +32,7 @@ sys.path.insert(0, BRIDGE_DIR)
 
 from feishu_bridge.core import worker_heartbeat  # noqa: E402
 from feishu_bridge.core.task_kind import media_kind  # noqa: E402,F401
+from feishu_bridge.core import night_sleep  # noqa: E402
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import guard_state  # noqa: E402
 import guard_pool  # noqa: E402
@@ -237,7 +238,7 @@ def wait(timeout=900, interval=0.5, exclude_ids=(), path=None,
          sleep=time.sleep, clock=time.monotonic,
          heartbeat_path=None, touch_fn=None, clear_fn=None,
          slot=1, claim=False, claim_fn=None, guard_fn=None,
-         fast_fn=None, interim_fn=None):
+         fast_fn=None, interim_fn=None, night_fn=None):
     """轮询直到有行或超时。返回 (rows, timed_out)。
 
     等待期持续 touch heartbeat（state=waiting）；命中行时
@@ -255,11 +256,23 @@ def wait(timeout=900, interval=0.5, exclude_ids=(), path=None,
             pid=os.getpid(), path=heartbeat_path))
     deadline = clock() + timeout
     started = clock()
+    night = night_fn or night_sleep.is_night
     _log("enter", timeout=int(timeout))
     last_touch = None
     fast_tried = set()
     fast_done = set()
     while True:
+        # 夜间休眠 23:00-08:00：守窗停守，不认领不快路径，
+        # 入队照常积压，08:00 hook 恢复唤醒。返回超时形态，
+        # main 据 night 状态输出 sleep 并退出码 4。
+        if night():
+            try:
+                night_sleep.tick()
+            except Exception:  # noqa: BLE001
+                pass
+            clear()
+            _log("sleep", waited_s=int(clock() - started))
+            return [], True
         # 分层目标③：轮询 0.5s 降守窗命中延迟；heartbeat 文件
         # 写节流到 5s 一次（新鲜阈值 20s，足够），不刷盘。
         if last_touch is None or clock() - last_touch >= 5:
@@ -370,6 +383,13 @@ def main(argv=None):
                            interval=args.interval,
                            exclude_ids=args.exclude_id,
                            slot=args.slot, claim=args.claim)
+    if timed_out and night_sleep.is_night():
+        print(json.dumps(
+            {"rows": [], "sleep": True,
+             "wake_at": night_sleep.wake_at().isoformat(),
+             "seconds_until_wake": night_sleep.seconds_until_wake()},
+            ensure_ascii=False))
+        return 4
     print(json.dumps({"rows": rows}, ensure_ascii=False))
     return 3 if timed_out else 0
 

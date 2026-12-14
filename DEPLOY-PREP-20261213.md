@@ -605,3 +605,16 @@ bash tests_local/run_all.sh   # 全量测试 + 分支覆盖率 + coverage.json
 - 新增 `core/reaction_scenes.py`：22 场景（happy/laugh/praise/love/surprise/thinking/celebrate/comfort/food/weather/animal/work/thanks/encourage/greeting/tired/luck/sport/entertainment/agree/cute/oops）→多表情候选，中文别名；轮换状态 `reaction_rotation.json` 避开场景上次+全局最近 8 个。
 - 白名单扩至约 100 个（官方枚举核对，负面/粗鲁不进）；react 工具支持 `scene:<场景>`/中文场景名，直点枚举兼容，返回实际 emoji。
 - 守则改报场景不挑表情，克制原则不变。新增 test_reaction_scenes 6 例，全量 run_all exit 0、覆盖率 TOTAL 90%。演示：id144 点 OnIt+APPLAUSE、id143 点 THUMBSUP（praise 轮换起点）。
+
+## 重启推送消息修复（2026-12-14）
+- 现象属实：看门狗历史 14 次 recovered wake，13 次 total_enqueued=0，14 次全带 discovery_error（群聊 im:chat 权限按最小权限故意未开，会话发现每次重启必报错）；3 次 skipped_overflow>0。恢复 wake 按 prompt 必发断线恢复通知，故每次重启总推送。
+- 根因1：backfill_needs_notify 把 discovery_error 算用户影响。
+- 根因2：实时路径不推进水位，重启回补重扫上次重启以来全部用户消息；旧顺序先 5 条上限截断再入队去重，已入库消息误计 skipped_overflow。
+- 修复：gateway 回补在 overflow 上限前剔除已入库 message_id（计 skipped_dup_id）；watchdog discovery_error 不再触发通知（只留 wss_status/日志），私聊回补干净重启静默。真回补>0/真 overflow/会话 error/truncated 仍通知。已同步 ~/hooks/scripts/feishu-bridge-watchdog.sh。
+- 验证：新增 2 回归测试，全量 run_all exit 0 覆盖率 90%；重启 gateway 回补 found=0 enqueued=0 overflow=0，看门狗连续 silent healthy，wss connected，health ok。
+
+## 夜间休眠（2026-12-14 机主定版）
+- 23:00-08:00 Asia/Shanghai：core/night_sleep.py 状态机（开关 FEISHU_NIGHT_SLEEP 默认开、=0 关闭，.env 已设 1）；wait_next 夜里停守返回 sleep=true 退出码 4（清心跳）；hook 夜里不唤醒/不跑快路径与卡住检查，入队照常积压；queue 看门狗进度/异常与失败重试夜间静默（审批通知、真找回恢复通知保留紧急例外）；watchdog 积压唤醒夜间抑制（服务恢复保留）。
+- 晚安/早安普通文本气泡不建卡：23 点档首次 tick 发「晚安。」（半夜重启不补发），08:00 恢复发「早安。」（有积压带「夜间积压 N 条消息，我开始处理了」），每期一次、失败下轮重试、状态 night_sleep_state.json 原子写 0600。
+- 探针 sleep_start/sleep_end/wake_greeting 事件；latency_probe 诊断扣夜间重叠，夜间等待不算阻塞。
+- 测试 test_night_sleep 10 例；守则文件已同步（hook 定义 prompt 待主 agent hooks.update）；hook 脚本已同步 ~/hooks/scripts，queue 已重启 health ok。

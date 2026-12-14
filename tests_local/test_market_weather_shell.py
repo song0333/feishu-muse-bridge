@@ -1423,13 +1423,22 @@ class TestWatchdogHook(ShellBase):
             {"total_enqueued": 0, "chats": [{"error": "boom"}]},
             {"total_enqueued": 0, "chats": [{"truncated": True}]},
             {"total_enqueued": 0, "truncated": True, "chats": []},
-            {"total_enqueued": 0, "discovery_error": "x", "chats": []},
             {"enqueued": 2},  # 旧格式顶层 enqueued
         ]
         for bf in variants:
             with self.subTest(backfill=bf):
                 out = self._recovery(600, backfill=bf)
                 self.assertIn("WAKE: feishu bridge recovered", out)
+
+    def test_recovery_discovery_error_only_silent(self):
+        # 群聊权限故意未开，discovery_error 每次重启都有；私聊回补
+        # 干净时必须静默，不能每次重启推恢复通知。
+        out = self._recovery(600, backfill={
+            "total_enqueued": 0, "discovery_error": "no im:chat scope",
+            "chats": [{"skipped_overflow": 0, "error": None,
+                       "truncated": False}]})
+        self.assertIn("SILENT: feishu bridge recovered (no user impact)",
+                      out)
 
     def test_pending_converts_to_recovery(self):
         self.set_state({"outage_since": 0, "cause": "", "notified": False,

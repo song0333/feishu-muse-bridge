@@ -1755,6 +1755,23 @@ def run_backfill_session(conn, chat_id: str, list_fn, now_ms: int,
             by_text[key] = (ct, mid, item, text)
     deduped = sorted(by_text.values(), key=lambda p: (p[0], p[1]))
     summary["skipped_dup_text"] += len(candidates) - len(deduped)
+    # 重启静默修复：实时路径已入库的消息（message_id 已在库）必须在
+    # overflow 上限之前剔除。实时路径不推进水位，重启回补会重扫上次
+    # 重启以来的全部用户消息；旧顺序先按 5 条上限截断、再靠入队去重，
+    # 已处理消息被误计 skipped_overflow，看门狗据此每次重启都发恢复
+    # 通知。先剔已入库，overflow 只统计真正未见过且被上限丢弃的。
+    if deduped:
+        try:
+            marks = ",".join("?" for _ in deduped)
+            existing = {r[0] for r in conn.execute(
+                f"SELECT message_id FROM messages WHERE message_id IN ({marks})",
+                [p[1] for p in deduped])}
+        except Exception:  # noqa: BLE001 - 查不到按未入库，入队去重兜底
+            existing = set()
+        if existing:
+            fresh = [p for p in deduped if p[1] not in existing]
+            summary["skipped_dup_id"] += len(deduped) - len(fresh)
+            deduped = fresh
     # 上限：超过 5 条只入队最新 5 条，其余计 skipped_overflow。
     if len(deduped) > BACKFILL_MAX_ENQUEUE_PER_CHAT:
         overflow = len(deduped) - BACKFILL_MAX_ENQUEUE_PER_CHAT

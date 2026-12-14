@@ -279,6 +279,22 @@ def diagnose(row, events=None, now_ms=None):
     stuck = (row.get("status") in ("processing", "sending")
              and create and total > THRESHOLDS["stuck"])
     cause = None
+    # 夜间休眠不算阻塞：排队认领扣掉休眠重叠，扣完不超阈值
+    # 且无其它异常时不报（sleep 事件在 probe_events 可查）。
+    _sleep_secs = 0.0
+    try:
+        sys.path.insert(0, BRIDGE_DIR)
+        from feishu_bridge.core.night_sleep import sleep_overlap_secs
+        _claim = _ms(row, "first_claimed_at") or now_ms
+        _sleep_secs = sleep_overlap_secs(create, _claim)
+    except Exception:  # noqa: BLE001
+        pass
+    if _sleep_secs:
+        segs["夜间休眠"] = round(_sleep_secs, 1)
+        if "排队认领" in segs:
+            segs["排队认领"] = round(
+                max(0.0, segs["排队认领"] - _sleep_secs), 1)
+        total = max(0.0, total - _sleep_secs)
     _ap_wait = _ms(row, "approval_wait_at_ms")
     _ap_done = _ms(row, "approval_resolved_at_ms")
     _ap_secs = ((_ap_done - _ap_wait) / 1000 if _ap_wait and _ap_done

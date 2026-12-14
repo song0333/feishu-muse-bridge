@@ -1357,6 +1357,21 @@ class TestBackfillSession(GatewayBase):
         # 水位仍推进到末端，被丢弃的不再重扫
         self.assertEqual(gateway.get_watermark(self.conn, DM)[1], "om_7")
 
+    def test_existing_ids_not_counted_as_overflow(self):
+        # 重启静默回归：上次重启以来实时已入库 6 条 + 真新 2 条，
+        # 已入库的不能被 5 条上限误计 overflow（看门狗据此误推通知）。
+        now = NOW_MS()
+        for i in range(6):
+            self.insert(f"om_old{i}", content=f"old{i}")
+        items = [msg_item(f"om_old{i}", now - (10 - i) * 1000, f"old{i}")
+                 for i in range(6)]
+        items += [msg_item("om_new1", now - 2000, "new1"),
+                  msg_item("om_new2", now - 1000, "new2")]
+        s, _ = self.run_session([(items, False, "")], now=now)
+        self.assertEqual((s["found"], s["enqueued"],
+                          s["skipped_overflow"], s["skipped_dup_id"]),
+                         (8, 2, 0, 6))
+
     def test_dup_text_in_db_and_dup_id(self):
         now = NOW_MS()
         self.insert("om_existing", content="already here")

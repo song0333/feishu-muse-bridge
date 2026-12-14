@@ -51,6 +51,7 @@ from feishu_bridge.core.feishu_util import (DEFAULT_TEXT_CHUNK_LIMIT, chunk_text
                          is_short_link_share, make_uuid,
                          normalize_text_link_share, parse_target,
                          strip_markdown)
+from feishu_bridge.core import night_sleep as _night
 from feishu_bridge.core import probe as _probe
 from feishu_bridge.core.guard import (ensure_mentions_allowed,
                                     ensure_outbound_target, sender_allowed,
@@ -761,6 +762,8 @@ def retry_failed_replies(send_fn=None, now=None):
     （reply_text 为空）由 hook 第 1 段的执行器处理，不进这里。
     """
     now = int(now if now is not None else time.time())
+    if _night.is_night(now):
+        return 0, 0, 0  # 夜间休眠：失败重试主动推送延到 08:00
     if send_fn is None:
         send_fn = send_reply_to_feishu
     attempted = sent_ok = given_up = 0
@@ -970,6 +973,8 @@ WATCHDOG_ALERT_SECS = 120
 def watchdog_once(now=None, send_text=None, send_options=None):
     """扫 processing 行发进度/异常，返回 (progress_sent, alert_sent)。"""
     now = int(now if now is not None else time.time())
+    if _night.is_night(now):
+        return 0, 0  # 夜间休眠：进度/异常主动推送静默
     send_text = send_text or (
         lambda chat_id, text, scope: send_reply_to_feishu(
             chat_id, [text], uuid_scope=scope)[0])
