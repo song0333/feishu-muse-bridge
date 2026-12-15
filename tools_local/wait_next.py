@@ -356,6 +356,12 @@ def wait(timeout=900, interval=0.5, exclude_ids=(), path=None,
                 state = (guard_fn or guard_state.record_hit)(slot)
                 if state.get("rollover"):
                     rows[0] = {**rows[0], "rollover": True,
+                               "guard_rounds": state["rounds"],
+                               "guard_generation":
+                                   state.get("generation")}
+                if state.get("context_check_due"):
+                    # 每 50 轮：守窗本轮后自检上下文占比
+                    rows[0] = {**rows[0], "context_check": True,
                                "guard_rounds": state["rounds"]}
             except Exception:  # noqa: BLE001 计数失败不阻塞处理
                 pass

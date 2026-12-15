@@ -625,3 +625,19 @@ bash tests_local/run_all.sh   # 全量测试 + 分支覆盖率 + coverage.json
 - 3 池路由均衡：core/pool_balance.py，槽1 simple 优先（旧行优先）+长活行龄≥10s 兜底排后；槽2 长活优先，simple 积压≥3 或行龄≥15s（旧 5s，槽2 抢 simple 致槽1 闲）才分担；槽3 临时全接 simple 优先。guard_pool 改委托 core。探针池维度加占比/simple 占比/均衡判定（总≥10 且槽占比<25% 标不均衡；实测槽1 8%/槽2 92% 正确报警）。
 - 测试：新增 test_opt_top3 35 例（判定边界/夜间不误拉起/去重/截断豁免/路由排序/均衡指标/探针集成），test_guard_pool 分担阈值更新 15s。全量 940/940 OK，覆盖率 TOTAL 90%（中途 1 例 gateway timer flaky 单跑通过、重跑全绿）。
 - 部署：hook 同步 ~/hooks/scripts，queue 重启双服务 active、health ok。守则文件已同步（hook 定义 prompt 待主 agent hooks.update）。
+
+## 守窗旁聊增殖修复（2026-12-15 用户反馈发对话勤旁聊一直增加）
+- 根因确认：guard_state 达阈值（旧 200 轮/12h）后每轮 record_hit 都返回 rollover=true，交接延迟/失败时频繁聊天每轮都可能再建一个旁聊；reset() 历史上从未被调用（交接后计数不清零，新守窗立刻又达阈值）；旧守窗旁聊从不归档，列表只增不减。存量状态实测槽1 153 轮/started_at 已 59h、槽2 66 轮/50h。
+- 修复1 只信号一次：tools_local/guard_state.py 状态带 generation+rollover_signaled_at，达阈值首次信号落盘，之后 rollover=false（rollover_due=true 表示待交接）；信号后满 30 分钟未 reset 才重信号防丢，之后每满一个间隔再信号。reset() 改为进入下一代（generation+1、计数清零、不删文件留痕），reset 后才可再信号。探针 rollover 事件只在真信号时记。wait_next 首行带 guard_generation。FEISHU_GUARD_STATE 设了双槽也分文件（槽2 加后缀）。
+- 修复2 阈值提高：默认 400 轮/24h（旁聊自带 compaction），env FEISHU_GUARD_MAX_ROUNDS/FEISHU_GUARD_MAX_HOURS 可调不变，新增 FEISHU_GUARD_ROLLOVER_RESIGNAL_SECONDS（默认 1800、下限 60）；.env.example 已注明。
+- 修复3 守则交接流程（hooks/feishu-new-message.prompt.marley.md 已同步，hook 定义 prompt 待主 agent hooks.update，守窗读守则文件生效）：交接前先查 .env 本槽 guard chat id 是否已是新旁聊（已交接只 reset+归档旧旁聊不重建）；新建后更新 .env、确认新守窗心跳新鲜（guard_pool status）、reset 本槽 guard_state、最后 chat.archive 归档旧守窗旁聊（列表只留当前 2 个），归档失败不阻塞交接、记 guard-handoff.md 不重试循环。存量已增殖的旧旁聊未批量归档（需主 agent/机主确认后清，保留当前 2 个守窗）。
+- 存量状态迁移：部署时两槽 guard_session 状态 reset 进入 generation 2 清零——不迁移则新阈值上线即因 started_at 超 24h 双槽同时 rollover 真建旁聊；下次 rollover 在 400 轮/24h 后。部署中槽1 已按新代码信号一次（age 达阈值）后被迁移清零，未新建旁聊。
+- 测试：新增 test_guard_rollover 13 例（只信号一次含连发 17 轮、年龄达阈值只信号一次、30 分钟重信号边界、重信号间隔 env+下限、reset 代次+可再信号、默认 400/24 边界、env 覆盖/非法回落、双槽独立、旧状态迁移/损坏状态）。全量 953/953 OK，覆盖率 TOTAL 90%。部署验证：临时状态模拟 399 轮起连发 50 轮只信号 1 次、30 分钟重信号、reset 后新一代正常；双服务 active、health ok；guard_state/wait_next 为每轮新进程无需重启服务。改动未提交推送。
+
+## 夜间边界轮换+上下文用量自检（2026-12-15 机主定版）
+- 背景：业界共识压缩+外部记忆为主、轮换只在固定边界（OpenClaw 默认不轮换/每日凌晨重置，Anthropic 压缩配记忆）。在防增殖修复（只信号一次+400轮/24h+归档旧）基础上再收紧信号时机。
+- 夜间边界：tools_local/guard_state.py `_signal_allowed`——夜间休眠开启（默认）时白天 08-23 与夜里永不信号 rollover，超标只标 rollover_due+rollover_deferred、靠 compaction+共享上下文继续守；只在晨窗 08:00-09:00 Asia/Shanghai 检查，rounds≥400 或 age≥24h 才信号，每槽每天至多一次（按上海日期判当天已信号），晨窗错过不补信号、次日晨窗再检，信号后未交接当天不重信号、次日晨窗才再信号。休眠关闭（FEISHU_NIGHT_SLEEP=0）回落随时信号+30 分钟重信号（每代只信号一次机制不变）。/new 手动不受限。
+- 上下文自检：平台自动压缩阈值不可配，提前留档。每 50 轮 record_hit 标 context_check_due，wait_next rows 首行带 context_check=true；守则要求守窗回复后用 session_status 查占比，跑 `guard_state.py context <槽> <占比>` 记录（状态文件 context_pct/context_checked_at + 探针 context_usage 事件，detail 只记槽号百分比）。≥80% 标 context_pending_morning 待晨间轮换（不受 400/24 阈值限制，晨窗即信号，白天不立即换）并主动写 guard-handoff.md；≥95% 返回 immediate_handoff 立即交接防强制压缩丢细节；占比回落 <80% 清待轮换标记。reset 清上下文状态。guard_state 新增 CLI（context/reset 子命令）。
+- 守则同步：hooks/feishu-new-message.prompt.marley.md 守窗段改夜间边界口径、新增「上下文用量自检」段、池段与夜间休眠段同步晨间轮换流程（交接文件→新旁聊→更新 .env→心跳确认→reset→归档旧）；hook 定义 prompt 待主 agent hooks.update（守窗读守则文件生效）。.env.example 已注明。
+- 测试：test_guard_rollover 新增晨窗 10 例（白天超标不信号、晨窗一次/天、错过晨窗次日再检、未交接次日晨窗重信号、07:59:59/08:00/08:59:59/09:00 边界、年龄阈值晨窗、未达阈值晨窗不信号、休眠关回落、双槽独立、晨窗 reset 新代）+ 上下文自检 6 例（每50轮标记、79.9/80/94.9/95 动作、待轮换晨窗信号、回落清标记、非法占比拒绝、reset 清状态）；旧用例切 FEISHU_NIGHT_SLEEP=0 回落语义。全量 969/969 OK，覆盖率 TOTAL 90%。
+- 部署验证（不真建旁聊）：临时状态模拟 450 轮白天 15:00 rollover=false/deferred=true、次日 08:05 信号一次、08:40 不再信号；占比 85 白天 pending 不换、次日晨窗信号；CLI context 96 返回 immediate_handoff。queue 已重启（探针新事件），双服务 active、health ok；guard_state/wait_next 每轮新进程即时生效。存量两槽 generation 2 低轮次，无即时轮换。改动未提交推送。

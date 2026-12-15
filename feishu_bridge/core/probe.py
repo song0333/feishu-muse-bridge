@@ -19,7 +19,7 @@ EVENTS = (
     "interim", "guard_blocked", "watchdog_progress",
     "approval_wait", "approval_resolved",
     "sleep_start", "sleep_end", "wake_greeting",
-    "no_receiver", "simple_trimmed",
+    "no_receiver", "simple_trimmed", "context_usage",
 )
 
 DDL = """
